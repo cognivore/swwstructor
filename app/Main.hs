@@ -66,6 +66,7 @@ import Swwstructor.Server.Notify (BookingCtx (..), siteSlots)
 import Swwstructor.Server.Reminders (startReminderLoop)
 import Swwstructor.Server.DirectBooking (DirectBooking (..), startCheckoutReconciler)
 import Swwstructor.Server.DirectStripe (liveDirectStripe)
+import Swwstructor.Server.CompensationStripe (liveCompensationStripe)
 import Swwstructor.Server.Invitation (InvitationTier (..))
 import Swwstructor.Server.InvitationStripe (fetchInvitationPrice)
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
@@ -222,6 +223,7 @@ main = do
           , aeDatedCatalog = freshCatalog
           , aeInvitationPrice = \tier -> fetchInvitationPrice mgr loadStripe tier (case tier of Friend -> friendPrice; Partner -> partnerPrice)
           , aeInvitationArtwork = artwork
+          , aeCompensation = liveCompensationStripe mgr loadStripe (T.pack baseUrl)
           }
 
   -- The reminder loop: retries unfinished booking side effects and sends the

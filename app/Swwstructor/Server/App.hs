@@ -138,8 +138,11 @@ import Swwstructor.Server.Booking
   ( BookingStore
   , RedeemError (AlreadyRedeemed, CodeNotFound, SlotFull, SlotUnknown, WeekFull)
   , Redemption (redSlotId, redName)
-  , Ticket (tkCode, tkProduct, tkRedemption, tkPaymentRef)
+  , Ticket (tkCode, tkProduct, tkRedemption, tkPaymentRef, tkCancellation)
+  , Cancellation(..), Replacement(..), recordFullRefund, saveCompensationLink, cancelSoldClass
+  , getDiscount, setDiscount, discountOf, discountPercent
   , issueTicket
+  , issueReplacement
   , isTicketCode
   , listTickets
   , newTicketCode
@@ -158,6 +161,7 @@ import Swwstructor.Server.Booking
   , beginInvitationCheckout, availableInvitationSlots, listInvitationPurchases, InvitationPurchase (..)
   )
 import qualified Swwstructor.Server.Invitation as Inv
+import Swwstructor.Server.CompensationStripe
 import Swwstructor.Server.InvitationStripe (InvitationPrice (..))
 import Swwstructor.Server.InvitationArtwork
   ( ArtworkRenderer, ArtifactFormat (..), InvitationStyle (..), InvitationEventDetails (..), renderInvitationArtifact )
@@ -210,7 +214,7 @@ import Swwstructor.Server.Stripe
   )
 import Swwstructor.Server.DirectStripe
   ( DirectStripe (..), DirectSession (..), SessionState (..)
-  , isManagedPayment, directPaymentOf, directSessionOf
+  , isManagedPayment, directPaymentOf, directSessionOf, DirectPayment(..), isReplacementPayment, replacementPaymentOf
   )
 import Swwstructor.Server.DirectBooking
   ( DirectBooking (..), CheckoutProgress (..), resumeCheckout, confirmPayment, applySession )
@@ -268,6 +272,7 @@ data AppEnv = AppEnv
   -- authorise a purchase. Replaceable in application tests.
   , aeInvitationPrice :: !(Inv.InvitationTier -> IO (Either Text InvitationPrice))
   , aeInvitationArtwork :: !ArtworkRenderer
+  , aeCompensation :: !CompensationStripe
   }
 
 currentSite :: AppEnv -> ActionM SiteSpec
@@ -487,6 +492,9 @@ swwApp env = do
   get "/admin/stripe" (adminGate env (handleStripe env Nothing))
   get "/admin/bookings" (adminGate env (handleBookings env Nothing))
   post "/admin/bookings/slot" (reservationEmailGate env (handleSlotEdit env))
+  post "/admin/bookings/cancel-sold" (reservationEmailGate env (handleSoldCancellation env))
+  post "/admin/bookings/refund" (reservationEmailGate env (handleRefundCheck env))
+  post "/admin/bookings/discount" (reservationEmailGate env (handleDiscount env))
   post "/admin/reservation-emails/save" (reservationEmailGate env (handleReservationEmailsSave env))
   post "/admin/reservation-emails/test" (reservationEmailGate env (handleReservationEmailsTest env))
   post "/admin/reservation-emails/retry" (reservationEmailGate env (handleReservationEmailsRetry env))
@@ -847,6 +855,13 @@ handleWebhook env = do
                   case recorded of
                     Right (Right _) -> pure ()
                     _ -> status status503 >> text "booking recording deferred; please retry" >> finish
+              else if isReplacementPayment rawBytes then case replacementPaymentOf rawBytes of
+                Nothing -> status status400 >> text "replacement payment evidence is incomplete" >> finish
+                Just payment -> do
+                  result <- liftIO (tryStorage (issueReplacement (aeBookings env) (dpId payment) (dpCode payment) (dpPrice payment)))
+                  case result of
+                    Right (Right _) -> pure ()
+                    _ -> status status503 >> text "replacement recording deferred; please retry" >> finish
               else case webhookPaymentOf rawBytes of
                 Just info | piSucceeded info -> case piReference info of
                   Just (ClassCode code) -> do
@@ -914,6 +929,7 @@ paymentCodePage th an p = messagePage th an "Payment recorded — payment-only c
 
 -- | The post-payment page: the ticket code, and where to cash it in.
 ticketPage :: Theme -> Maybe Analytics -> Ticket -> Html
+ticketPage th _ t | tkCancellation t /= Attending = cancelledPage th t
 ticketPage th an t =
   messagePage th an "Thank you — you have a ticket!" $
     htmlConcat
@@ -1035,6 +1051,7 @@ handleBookingPage env = do
     Nothing -> do
       status status404
       htmlOf (simplePage th (aeAnalytics env) "No such booking" "That booking code was not recognised \x2014 check it against your Stripe receipt.")
+    Just (LessonBooking t _) | tkCancellation t /= Attending -> htmlOf (cancelledPage th t)
     Just (LessonBooking t Nothing) -> htmlOf (ticketPage th Nothing t)
     Just (PaymentPreview p Nothing) -> htmlOf (paymentCodePage th (aeAnalytics env) p)
     Just (LessonBooking t (Just s)) -> renderDetails (tkCode t) (tkProduct t) s "You're booked!" (preferredNameForm env t)
@@ -1085,7 +1102,7 @@ handleBookingIcs :: AppEnv -> ActionM ()
 handleBookingIcs env = do
   found <- lookupBooking env
   let entry = case found of
-        Just (LessonBooking t (Just s)) -> Just (CalendarTicket (tkCode t) (tkProduct t) ConfirmedClass, s)
+        Just (LessonBooking t (Just s)) | tkCancellation t == Attending -> Just (CalendarTicket (tkCode t) (tkProduct t) ConfirmedClass, s)
         Just (PaymentPreview p (Just s)) -> Just (CalendarTicket (pcCode p) (pcProduct p) PaymentPending, s)
         _ -> Nothing
   case entry of
@@ -1745,9 +1762,69 @@ handleBookings env mfl = do
   emails <- liftIO (readReservationEmails (aeBookings env))
   epoch <- liftIO (readIORef (aeSession env))
   occupied <- liftIO (occupiedSlotIds (aeBookings env))
-  htmlOf (bookingsPage tickets occupied (siteSlots site) bundle emails (reservationEmailCsrf env epoch) mfl)
+  discount <- liftIO (getDiscount (aeBookings env))
+  htmlOf (bookingsPage tickets occupied discount (siteSlots site) bundle emails (reservationEmailCsrf env epoch) mfl)
+
+handleDiscount :: AppEnv -> ActionM ()
+handleDiscount env = do
+  input <- fromMaybe "" <$> formParamMaybe "percent"
+  case readMaybe (T.unpack input) >>= discountOf of
+    Nothing -> status status400 >> handleBookings env (Just "Enter a whole percentage from 0 to 99.")
+    Just discount -> do
+      result <- liftIO (setDiscount (aeBookings env) discount)
+      either (\why -> status status503 >> handleBookings env (Just why))
+        (const (handleBookings env (Just "Saved the discount for new full-price cancellation offers."))) result
 
 data SlotEdit = CancelSlot | MoveSlot Day
+
+cancelledPage :: Theme -> Ticket -> Html
+cancelledPage th t = messagePage th Nothing "Your class has been cancelled" $
+  para (case tkCancellation t of
+    AwaitingRefund -> "The school cancelled this class. Please keep your Stripe receipt. You can contact the school with your ticket code for a refund update."
+    _ -> "Stripe has confirmed a full refund for this ticket to the original payment method.")
+  <> codeLine (tkCode t)
+
+handleSoldCancellation :: AppEnv -> ActionM ()
+handleSoldCancellation env = do
+  sid <- fromMaybe "" <$> formParamMaybe "slot"
+  result <- liftIO (cancelSoldClass (aeBookings env) sid)
+  case result of
+    Left why -> status status409 >> handleBookings env (Just why)
+    Right () -> handleBookings env (Just "Class cancelled. Open each affected ticket in Stripe to refund the buyer, then check its refund here.")
+
+handleRefundCheck :: AppEnv -> ActionM ()
+handleRefundCheck env = do
+  code <- fromMaybe "" <$> formParamMaybe "ticket"
+  let store = aeBookings env
+      provider = aeCompensation env
+      failure why = status status409 >> handleBookings env (Just why)
+      complete = handleBookings env (Just "Stripe confirmed the refund. The ticket row shows its compensation status.")
+      finishOffer t (PreparingLink r) = do
+        link <- liftIO (replacementLink provider t r)
+        case link of
+          Left why -> failure why
+          Right url -> do
+            saved <- liftIO (saveCompensationLink store code r url)
+            either failure (const complete) saved
+      finishOffer _ _ = complete
+      replacementOf t = case tkCancellation t of
+        PreparingLink r | maybe True ((> 0) . discountPercent) (extraDiscount r) -> Just (replacementCode r)
+        CompensationLink r _ | maybe True ((> 0) . discountPercent) (extraDiscount r) -> Just (replacementCode r)
+        _ -> Nothing
+  tickets <- liftIO (listTickets store)
+  case filter ((== code) . tkCode) tickets of
+    [t] | AwaitingRefund <- tkCancellation t -> do
+      hold <- liftIO (lookupCheckoutHold store code)
+      let ordinary = (hold >>= chInvitation) == Nothing && not (any ((== Just code) . replacementOf) tickets)
+      evidence <- liftIO (checkRefund provider t ordinary)
+      case evidence of
+        Left why -> failure why
+        Right NotFullyRefunded -> failure "Stripe has not confirmed a successful full refund. Review the payment in Stripe, then check again."
+        Right (FullyRefunded fare) -> do
+          result <- liftIO (recordFullRefund store code fare)
+          either failure (finishOffer t) result
+    [t] | tkCancellation t /= Attending -> finishOffer t (tkCancellation t)
+    _ -> failure "Select a ticket from a cancelled class."
 
 handleSlotEdit :: AppEnv -> ActionM ()
 handleSlotEdit env = do

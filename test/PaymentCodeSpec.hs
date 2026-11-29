@@ -24,6 +24,7 @@ import StickyWM (JSON (..), encode)
 import Swwstructor.Content (PageSpec (..), SectionSpec (..), SiteSpec (..), SlotSpec (..), slotIdOf)
 import Swwstructor.Server.App (AppEnv (..), Stage (Test), swwApp)
 import Swwstructor.Server.DirectStripe (liveDirectStripe)
+import Swwstructor.Server.CompensationStripe
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
 import Swwstructor.Server.Booking
 import Swwstructor.Server.Catalog (newCatalogCache)
@@ -79,7 +80,7 @@ exercise dir = do
   calendarAttempts <- newIORef (0 :: Int)
   artwork <- newArtworkRenderer (dir </> "artwork")
   let ctx = BookingCtx manager lessons True (modifyIORef' calendarAttempts (+ 1) >> pure Nothing) (pure Nothing) [] "Okashi School" "https://okashi-school.com" "Europe/London" "+00:00" (pure [slot]) (listVenues venues) "kitchen"
-      env = AppEnv site "https://okashi-school.com" Test secretFile master session "fixture-password" manager dir dir catalog spent lessons payments ctx venues Nothing (liveDirectStripe manager (pure Nothing)) (pure (Right [])) (const (pure (Left "fixture not configured"))) artwork
+      env = AppEnv site "https://okashi-school.com" Test secretFile master session "fixture-password" manager dir dir catalog spent lessons payments ctx venues Nothing (liveDirectStripe manager (pure Nothing)) (pure (Right [])) (const (pure (Left "fixture not configured"))) artwork (liveCompensationStripe manager (pure Nothing) "https://okashi-school.com")
   app <- scottyApp (swwApp env)
   let requestTo target method path headers body = runSession (srequest (SRequest ((setPath defaultRequest path) {requestMethod = method, requestHeaders = headers}) body)) target
       request = requestTo app
@@ -180,7 +181,7 @@ exercise dir = do
   check "one private message per recipient, with reservation details" (length (emailsDeliveries queued) == 2 && all (\d -> all (`T.isInfixOf` deliveryBody d) ["PQRS-6789", "2027-01-13", "Places reserved: 2", "Preferred name: Fixture"] && "2 places reserved" `T.isPrefixOf` deliverySubject d) (emailsDeliveries queued))
   currentTickets <- listTickets lessons
   let doubleTickets = filter ((== "PQRS-6789") . tkCode) currentTickets
-      doublePage = renderHtml (bookingsPage doubleTickets mempty [slot] emptyBundle queued csrf Nothing)
+      doublePage = renderHtml (bookingsPage doubleTickets mempty defaultDiscount [slot] emptyBundle queued csrf Nothing)
   check "a double ticket occupies and displays two places" (takenFor doubleTickets slot == 2 && "2 booked / 8 places" `T.isInfixOf` doublePage)
   combinedPage <- request methodGet "/admin/bookings" [("Cookie", cookie)] ""
   check "admin sums places across different ticket sizes" ("3 booked / 8 places" `T.isInfixOf` bodyText combinedPage)

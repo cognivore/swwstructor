@@ -7,7 +7,7 @@ import Data.Text qualified as T
 import Data.Time.Clock (UTCTime)
 import Network.HTTP.Client (defaultManagerSettings, newManager)
 import Swwstructor.Content (SlotSpec (..))
-import Swwstructor.Server.Booking (Ticket (..), newBookingStore)
+import Swwstructor.Server.Booking (Cancellation (Attending), Ticket (..), newBookingStore)
 import Swwstructor.Server.Notify (BookingCtx (..), CalendarTicket (..), CalendarStatus (..), bookingIcs)
 import Swwstructor.Server.Venues (Venue (..), venueLocation)
 import System.Directory (getTemporaryDirectory, removeFile)
@@ -24,7 +24,7 @@ main = do
   let area = "Ukiyo, Covent Garden"
       venue = Venue "ukiyo" "UKIYO" "8 Slingsby Place, London WC2E 9AB" area "" "" True Nothing
       slot = SlotSpec "2027-01-13" "19:30" "21:30" area 8 0 "Mochi class"
-      ticket = Ticket "ABCD-2345" "Group Single" "pi_fixture" "2026-10-29T12:00:00Z" "1" Nothing []
+      ticket = Ticket "ABCD-2345" "Group Single" "pi_fixture" "2026-10-29T12:00:00Z" "1" Nothing [] Attending
       ctx = BookingCtx manager store True (pure Nothing) (pure Nothing) [] "Okashi School" "https://okashi-school.com" "Europe/London" "+00:00" (pure [slot]) (pure [venue]) "kitchen"
       -- A class months away must already contain its address. This is the
       -- actual calendar renderer, with no network, paid ticket or booking write.

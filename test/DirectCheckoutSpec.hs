@@ -11,7 +11,7 @@ import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
-import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -30,6 +30,7 @@ import Swwstructor.Server.App (AppEnv (..), Stage (Test), swwApp)
 import Swwstructor.Server.Booking
 import Swwstructor.Server.Catalog (primedCatalogCache)
 import Swwstructor.Server.DirectStripe
+import Swwstructor.Server.CompensationStripe
 import qualified Swwstructor.Server.Invitation as Inv
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
 import Swwstructor.Server.InvitationStripe (InvitationPrice (..), validateInvitationPrice)
@@ -86,6 +87,8 @@ exercise dir = do
   loseCreate <- newIORef False
   rejectCreate <- newIORef False
   failExpiry <- newIORef False
+  refunded <- newIORef False
+  linkRequests <- newIORef []
   artwork <- newArtworkRenderer (dir </> "artwork")
   let stripe = DirectStripe
         { directCreate = \request -> do
@@ -125,6 +128,14 @@ exercise dir = do
         , aeDirectStripe = stripe, aeDatedCatalog = readIORef items
         , aeInvitationPrice = \tier -> pure (Right (InvitationPrice (case tier of Inv.Friend -> "price_friend"; Inv.Partner -> "price_partner") "Mochi class invitation"))
         , aeInvitationArtwork = artwork
+        , aeCompensation = CompensationStripe
+            (\t ordinary -> do
+              settled <- readIORef refunded
+              let fare = if ordinary then FullFare (price GBP (if tkSeats t == "2" then 150 else 80)) else DiscountFare (price GBP 65)
+              pure (Right (if settled then FullyRefunded fare else NotFullyRefunded)))
+            (\t r -> do
+              modifyIORef' linkRequests (paymentLinkFields "https://okashi-school.com" t r :)
+              pure (Right "https://buy.stripe.com/test_Example"))
         }
   app <- scottyApp (swwApp env)
   let request method requestPath headers body = runSession (srequest (SRequest ((setPath defaultRequest requestPath) {requestMethod = method, requestHeaders = headers}) body)) app
@@ -604,6 +615,66 @@ exercise dir = do
   check "general invitations cannot start a dated checkout through a forged button" (status generalDatedBuy == 409 && not ("name=\"slot\"" `T.isInfixOf` textOf generalDatesPage))
   check "refused general dated checkout creates no hold" . (== Nothing) =<< lookupCheckoutHold bookings (codeOf generalDatesCookie)
   check "new public invitation presentation contains no middle dots" (not ("·" `T.isInfixOf` textOf fallbackPage))
+  bookingAdmin <- adminGet "/admin/bookings"
+  let formCsrf = tokenOf bookingAdmin
+      cancelSold s = adminPost "/admin/bookings/cancel-sold" [("csrf",formCsrf),("slot",slotIdOf s)]
+      verify c = adminPost "/admin/bookings/refund" [("csrf",formCsrf),("ticket",c)]
+  beforeCancel <- verify ordinaryCode
+  closed <- cancelSold first
+  cancelledPage <- get (path "/booking/" ordinaryCode "")
+  cancelledIcs <- get (path "/booking/" ordinaryCode "/calendar.ics")
+  check "only cancelled bookings enter refund review and stop confirming attendance"
+    (status beforeCancel == 409 && status closed == 200 && "Your class has been cancelled" `T.isInfixOf` textOf cancelledPage && status cancelledIcs == 404)
+  pendingRefund <- verify ordinaryCode
+  check "pending refunds issue no offer" (status pendingRefund == 409)
+  writeIORef refunded True
+  confirmed <- verify ordinaryCode
+  _ <- verify ordinaryCode
+  replacementRequests <- readIORef linkRequests
+  check "a repeated full refund check reuses one Stripe URL and preserves the replacement entitlement"
+    (status confirmed == 200 && "https://buy.stripe.com/test_Example" `T.isInfixOf` textOf confirmed && case replacementRequests of
+      [fields] -> lookup "restrictions[completed_sessions][limit]" fields == Just "1" &&
+        lookup "line_items[0][price_data][unit_amount]" fields == Just "7200" &&
+        lookup "payment_intent_data[metadata][sww_seats]" fields == Just "1"
+      _ -> False)
+  case replacementRequests of
+    [fields] | Just c <- lookup "payment_intent_data[metadata][sww_code]" fields -> do
+      let replacementEvent n = rawEvent "payment_intent.succeeded" (JObj
+            [("id",JStr "pi_replacement"),("status",JStr "succeeded"),("amount_received",JNum n),("currency",JStr "gbp"),
+             ("metadata",JObj [("sww_code",JStr (T.unpack c)),("sww_flow",JStr "compensation")])])
+      wrong <- signed (replacementEvent 1)
+      paidOnce <- signed (replacementEvent 7200)
+      repeatedPaid <- signed (replacementEvent 7200)
+      newTickets <- filter ((== c) . tkCode) <$> listTickets bookings
+      check "the signed replacement payment issues exactly one transferable ticket for the promised amount"
+        (map status [wrong,paidOnce,repeatedPaid] == [503,200,200] && case newTickets of
+          [t] -> tkRedemption t == Nothing && tkSeats t == "1"; _ -> False)
+    _ -> fail "Stripe replacement request did not contain the ticket reference."
+  _ <- cancelSold next
+  let changeRate p = adminPost "/admin/bookings/discount" [("csrf",formCsrf),("percent",p)]
+  badRate <- changeRate "130"
+  newRate <- changeRate "20"
+  discounted <- verify fallbackCode
+  doubleOffer <- verify doubleCode
+  _ <- verify ordinaryCode
+  allLinks <- readIORef linkRequests
+  check "the owner can change future full-price discounts while invitation buyers retain their fare"
+    (map status [badRate,newRate,discounted,doubleOffer] == [400,200,200,200] &&
+     "discounted price you originally paid" `T.isInfixOf` textOf discounted &&
+     map (lookup "line_items[0][price_data][unit_amount]") allLinks == map Just ["12000","6500","7200"])
+  restored <- newBookingStore (dir </> "bookings.json")
+  restoredTickets <- listTickets restored
+  check "the configured rate survives restart" . (== 20) . discountPercent =<< getDiscount restored
+  check "restart retains cancellation and the original compensation link" (classCancelled restoredTickets (slotIdOf first) &&
+    any (\t -> case tkCancellation t of CompensationLink _ url -> url == "https://buy.stripe.com/test_Example"; _ -> False) restoredTickets)
+  let session discount = JObj [("payment_intent", JStr "pi_paid"), ("payment_status", JStr "paid"),("currency",JStr "gbp"),
+                               ("amount_total", JNum 8000), ("amount_subtotal",JNum 8000), ("total_details",JObj [("amount_discount",JNum discount)])]
+      refunds state qty = JObj [("has_more",JBool False),("data",JArr [JObj [("status",JStr state),("amount",JNum qty),("currency",JStr "gbp"),("payment_intent",JStr "pi_paid")]])]
+      match d st n = refundEvidence True "pi_paid" (session d) (refunds st n)
+  check "Stripe evidence distinguishes full, partial, pending and promotional purchases"
+    (match 0 "succeeded" 8000 == Right (FullyRefunded (FullFare (price GBP 80))) &&
+     match 100 "succeeded" 8000 == Right (FullyRefunded (DiscountFare (price GBP 80))) &&
+     match 0 "succeeded" 4000 == Right NotFullyRefunded && match 0 "pending" 8000 == Right NotFullyRefunded)
   parserChecks
   priceCatalogChecks
   invitationPriceChecks

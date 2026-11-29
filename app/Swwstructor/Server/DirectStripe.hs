@@ -7,7 +7,7 @@
 module Swwstructor.Server.DirectStripe
   ( DirectStripe (..), DirectRequest (..), DirectSession (..), SessionState (..)
   , DirectPayment (..), liveDirectStripe, directPaymentOf, directSessionOf
-  , isDatedPayment, isManagedPayment, directFormParams
+  , isDatedPayment, isManagedPayment, isReplacementPayment, replacementPaymentOf, directFormParams
   ) where
 
 import Control.Exception (try)
@@ -193,9 +193,21 @@ isManagedPayment :: BS.ByteString -> Bool
 isManagedPayment = maybe False managedFlow . eventObject
 
 directPaymentOf :: BS.ByteString -> Maybe DirectPayment
-directPaymentOf raw = do
+directPaymentOf = readPayment managedFlow
+
+isReplacement :: JSON -> Bool
+isReplacement obj = stringField (metadata obj) "sww_flow" == Just "compensation"
+
+isReplacementPayment :: BS.ByteString -> Bool
+isReplacementPayment = maybe False isReplacement . eventObject
+
+replacementPaymentOf :: BS.ByteString -> Maybe DirectPayment
+replacementPaymentOf = readPayment isReplacement
+
+readPayment :: (JSON -> Bool) -> BS.ByteString -> Maybe DirectPayment
+readPayment matches raw = do
   obj <- eventObject raw
-  if stringField obj "status" /= Just "succeeded" || not (managedFlow obj) then Nothing else do
+  if stringField obj "status" /= Just "succeeded" || not (matches obj) then Nothing else do
     payment <- stringField obj "id"
     code <- stringField (metadata obj) "sww_code"
     amount <- priceFields obj "amount_received"

@@ -18,6 +18,9 @@
 -- and the ledger of what has been done (what keeps the loop idempotent).
 module Swwstructor.Server.Booking
   ( Ticket (..)
+  , Cancellation (..), Replacement (..), validPaymentLink, cancelSoldClass
+  , recordFullRefund, saveCompensationLink, classCancelled
+  , OriginalFare(..), Discount, discountPercent, discountOf, defaultDiscount, getDiscount, setDiscount, offerExplanation
   , Redemption (..)
   , RedeemError (..)
   , BookingStore
@@ -26,6 +29,7 @@ module Swwstructor.Server.Booking
   , newTicketCode
   , isTicketCode
   , issueTicket
+  , issueReplacement
   , redeemTicket
   , setEventId
   , claimNote
@@ -133,10 +137,87 @@ data Ticket = Ticket
   -- Sourced from the Stripe product's @sww_seats@ metadata; default @\"1\"@.
   , tkRedemption :: !(Maybe Redemption)
   , tkNotesSent :: ![Text]
+  , tkCancellation :: !Cancellation
   -- ^ ledger of one-off side effects done (@\"venue\"@: the venue
   -- address update on the staff calendar event)
   }
   deriving (Eq, Show)
+
+newtype Discount = Discount { discountPercent :: Int } deriving (Eq, Show)
+
+discountOf :: Int -> Maybe Discount
+discountOf n | n >= 0 && n <= 99 = Just (Discount n)
+             | otherwise = Nothing
+
+defaultDiscount :: Discount
+defaultDiscount = Discount 10
+
+data OriginalFare = FullFare !Price | DiscountFare !Price deriving (Eq, Show)
+
+data Replacement = Replacement { replacementCode :: !Text, replacementPrice :: !Price, preparedAt :: !Integer, extraDiscount :: !(Maybe Discount) }
+  deriving (Eq, Show)
+
+offerExplanation :: Replacement -> Text
+offerExplanation r = case extraDiscount r of
+  Nothing -> "Your flexiticket keeps the discounted price you originally paid."
+  Just (Discount 0) -> "Your flexiticket keeps the price you originally paid."
+  Just (Discount n) -> "Your flexiticket is " <> T.pack (show n) <> "% off your original full price."
+
+data Cancellation = Attending | AwaitingRefund | PreparingLink !Replacement | CompensationLink !Replacement !Text
+  deriving (Eq, Show)
+
+validPaymentLink :: Text -> Bool
+validPaymentLink url = case T.stripPrefix "https://buy.stripe.com/" url of
+  Just token -> not (T.null token) && T.length token <= 255 && T.all (`elem` ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" :: String)) token
+  Nothing -> False
+
+classCancelled :: [Ticket] -> Text -> Bool
+classCancelled ts sid = any (\t -> tkCancellation t /= Attending && (redSlotId <$> tkRedemption t) == Just sid) ts
+
+cancelSoldClass :: BookingStore -> Text -> IO (Either Text ())
+cancelSoldClass store sid = modifyData store $ \old@(BookingData policy ts emails holds invites) ->
+  let matches t = (redSlotId <$> tkRedemption t) == Just sid
+      close t | matches t && tkCancellation t == Attending = t {tkCancellation = AwaitingRefund}
+              | otherwise = t
+   in if any (\h -> activeHold h && (slotIdOf <$> checkoutSlot h) == Just sid) holds
+        then (old, Left "A checkout is in progress. Wait for Stripe to confirm payment or expiry, then reload Bookings.")
+      else if not (any matches ts) then (old, Left "No sold ticket is reserved for this date. Reload Bookings.")
+      else (BookingData policy (map close ts) emails holds invites, Right ())
+
+reservedReplacement :: Cancellation -> Maybe Text
+reservedReplacement (PreparingLink r) = Just (replacementCode r)
+reservedReplacement (CompensationLink r _) = Just (replacementCode r)
+reservedReplacement _ = Nothing
+
+getDiscount :: BookingStore -> IO Discount
+getDiscount store = do BookingData policy _ _ _ _ <- readMVar (bsVar store); pure policy
+
+setDiscount :: BookingStore -> Discount -> IO (Either Text ())
+setDiscount store new = modifyData store $ \(BookingData _ ts emails holds invites) ->
+  (BookingData new ts emails holds invites, Right ())
+
+recordFullRefund :: BookingStore -> Text -> OriginalFare -> IO (Either Text Cancellation)
+recordFullRefund store code fare = do
+  fresh <- newTicketCode store
+  now <- floor <$> getPOSIXTime
+  modifyData store $ \old@(BookingData policy ts emails holds invites) -> case filter ((== code) . tkCode) ts of
+    [t] | tkCancellation t == AwaitingRefund ->
+      let (replacement, reduction) = case fare of
+            DiscountFare p -> (p, Nothing)
+            FullFare (Price (Cents paid) cur) -> (Price (Cents ((paid * (100 - discountPercent policy) + 50) `div` 100)) cur, Just policy)
+          next = PreparingLink (Replacement fresh replacement now reduction)
+          used = any (\x -> tkCode x == fresh || reservedReplacement (tkCancellation x) == Just fresh) ts || any ((== fresh) . chCode) holds
+       in if priceAmount replacement <= Cents 0 then (old, Left "This percentage would make the flexiticket free. Lower the cancellation discount and check the refund again.")
+          else if used then (old, Left "The replacement ticket reference was already allocated. Retry the refund check.")
+          else (BookingData policy (replaceTicket t {tkCancellation = next} ts) emails holds invites, Right next)
+    [t] | tkCancellation t /= Attending -> (old, Right (tkCancellation t))
+    _ -> (old, Left "Cancel this class before reconciling its refund.")
+
+saveCompensationLink :: BookingStore -> Text -> Replacement -> Text -> IO (Either Text ())
+saveCompensationLink store code r url = modifyStore store $ \ts -> case filter ((== code) . tkCode) ts of
+  [t] | validPaymentLink url, tkCancellation t `elem` [PreparingLink r, CompensationLink r url] ->
+    (replaceTicket t {tkCancellation = CompensationLink r url} ts, Right ())
+  _ -> (ts, Left "The payment link does not match the prepared replacement. Check the payment link in Stripe before sharing it.")
 
 -- | Why a redemption was refused (each gets its own user-facing message).
 data RedeemError
@@ -230,7 +311,7 @@ holdErrorMessage err = case err of
   HoldTicketNotConfirmed -> "A confirmed booking is required to change the preferred name. No booking was changed."
   HoldInvitationError err' -> invitationErrorMessage err'
 
-data BookingData = BookingData ![Ticket] !ReservationEmails ![CheckoutHold] !InvitationRegistry deriving (Eq)
+data BookingData = BookingData !Discount ![Ticket] !ReservationEmails ![CheckoutHold] !InvitationRegistry deriving (Eq)
 
 -- | Open the store; an absent file means no tickets yet. A present-but-corrupt
 -- file prevents startup: neither paid tickets nor the email outbox may be
@@ -240,7 +321,7 @@ newBookingStore path = do
   exists <- doesFileExist path
   tickets <-
     if not exists
-      then pure (BookingData [] emptyReservationEmails [] emptyInvitationRegistry)
+      then pure (BookingData defaultDiscount [] emptyReservationEmails [] emptyInvitationRegistry)
       else do
         r <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
         case r of
@@ -254,13 +335,13 @@ newBookingStore path = do
   pure (BookingStore var path)
 
 listTickets :: BookingStore -> IO [Ticket]
-listTickets store = do BookingData ts _ _ _ <- readMVar (bsVar store); pure ts
+listTickets store = do BookingData _ ts _ _ _ <- readMVar (bsVar store); pure ts
 
 listInvitations :: BookingStore -> IO [Invitation]
-listInvitations store = do BookingData _ _ _ invitations <- readMVar (bsVar store); pure (registryInvitations invitations)
+listInvitations store = do BookingData _ _ _ _ invitations <- readMVar (bsVar store); pure (registryInvitations invitations)
 
 lookupInvitation :: BookingStore -> InvitationToken -> IO (Maybe Invitation)
-lookupInvitation store token = do BookingData _ _ _ invitations <- readMVar (bsVar store); pure (registryLookupToken invitations token)
+lookupInvitation store token = do BookingData _ _ _ _ invitations <- readMVar (bsVar store); pure (registryLookupToken invitations token)
 
 createInvitation :: BookingStore -> InvitationDraft -> IO (Either InvitationError Invitation)
 createInvitation store draft = do
@@ -270,32 +351,32 @@ createInvitation store draft = do
       ident = parseInvitationId ("iv_" <> hex (BS.take 8 bytes))
       token = parseInvitationToken ("in_" <> hex (BS.drop 8 bytes))
   case (ident, token) of
-    (Just checkedId, Just checkedToken) -> modifyData store $ \old@(BookingData ts emails holds invitations) ->
+    (Just checkedId, Just checkedToken) -> modifyData store $ \old@(BookingData policy ts emails holds invitations) ->
       let invitation = invitationFromDraft checkedId checkedToken now draft
        in case registryInsert invitation invitations of
          Left err -> (old, Left err)
-         Right updated -> (BookingData ts emails holds updated, Right invitation)
+         Right updated -> (BookingData policy ts emails holds updated, Right invitation)
     _ -> fail "Invitation entropy encoding failed; no invitation was created."
 
 setInvitationEnabled :: BookingStore -> InvitationId -> Bool -> IO (Either InvitationError Invitation)
-setInvitationEnabled store ident enabled = modifyData store $ \old@(BookingData ts emails holds invitations) ->
+setInvitationEnabled store ident enabled = modifyData store $ \old@(BookingData policy ts emails holds invitations) ->
   case registrySetEnabled ident enabled invitations of
     Left err -> (old, Left err)
-    Right (updated, invitation) -> (BookingData ts emails holds updated, Right invitation)
+    Right (updated, invitation) -> (BookingData policy ts emails holds updated, Right invitation)
 
 -- | Permanently remove only an unused, disabled invitation. Even released
 -- checkouts retain attribution ownership; deletion and admission share a lock.
 deleteInvitation :: BookingStore -> InvitationId -> IO (Either InvitationError ())
-deleteInvitation store ident = modifyData store $ \old@(BookingData ts emails holds invitations) ->
+deleteInvitation store ident = modifyData store $ \old@(BookingData policy ts emails holds invitations) ->
   case registryDelete ident invitations of
     Left err -> (old, Left err)
     Right updated
       | any ((== Just ident) . fmap iaInvitationId . chInvitation) holds -> (old, Left InvitationHasHistory)
-      | otherwise -> (BookingData ts emails holds updated, Right ())
+      | otherwise -> (BookingData policy ts emails holds updated, Right ())
 
 listInvitationPurchases :: BookingStore -> IO [InvitationPurchase]
 listInvitationPurchases store = do
-  BookingData tickets _ holds _ <- readMVar (bsVar store)
+  BookingData _ tickets _ holds _ <- readMVar (bsVar store)
   pure [InvitationPurchase attribution ticket (chTarget hold) (chPrice hold) (tkCreatedAt ticket)
        | hold <- holds, HoldConfirmed payment <- [chState hold], Just attribution <- [chInvitation hold]
        , ticket <- tickets, tkCode ticket == chCode hold, tkPaymentRef ticket == payment]
@@ -308,7 +389,7 @@ seatUsage ts =
     (\(a, x) (b, y) -> (a + b, x || y))
     [ (redSlotId r, seatQuantityUsage (tkSeats t))
     | t <- ts
-    , Just r <- [tkRedemption t]
+    , tkCancellation t == Attending, Just r <- [tkRedemption t]
     ]
 
 seatQuantityUsage :: Text -> (Int, Bool)
@@ -344,7 +425,7 @@ occupiedWeekSessions ts holds slots wk =
 occupiedWeekSlots :: Map Text (Int, Bool) -> [Ticket] -> [CheckoutHold] -> [SlotSpec] -> S.Set (Text, Text)
 occupiedWeekSlots usage ts holds slots = S.fromList $
   [(mondayOf (slotDate s), slotIdOf s) | s <- slots <> mapMaybe checkoutSlot holds, takenFromUsage usage s > 0] <>
-  [(mondayOf day, redSlotId red) | ticket <- ts, Just red <- [tkRedemption ticket], Just day <- [dateFromSlotId (redSlotId red)]]
+  [(mondayOf day, redSlotId red) | ticket <- ts, tkCancellation ticket == Attending, Just red <- [tkRedemption ticket], Just day <- [dateFromSlotId (redSlotId red)]]
 
 dateFromSlotId :: Text -> Maybe Text
 dateFromSlotId ident
@@ -378,14 +459,14 @@ occupiedFor ts holds = takenFromUsage (occupiedUsage ts holds)
 -- does not remove them. The reconciliation adapter owns terminal evidence.
 bookingAvailability :: BookingStore -> [SlotSpec] -> IO [SlotSpec]
 bookingAvailability store slots = do
-  BookingData ts _ holds _ <- readMVar (bsVar store)
+  BookingData _ ts _ holds _ <- readMVar (bsVar store)
   let usage = occupiedUsage ts holds
-  pure [s {slotTaken = takenFromUsage usage s} | s <- slots]
+  pure [s {slotTaken = takenFromUsage usage s} | s <- slots, not (classCancelled ts (slotIdOf s))]
 
 occupiedSlotIds :: BookingStore -> IO (S.Set Text)
 occupiedSlotIds store = do
-  BookingData ts _ holds _ <- readMVar (bsVar store)
-  pure (M.keysSet (occupiedUsage ts holds))
+  BookingData _ ts _ holds _ <- readMVar (bsVar store)
+  pure (M.keysSet (occupiedUsage ts holds) <> S.fromList [redSlotId r | t <- ts, tkCancellation t /= Attending, Just r <- [tkRedemption t]])
 
 -- | Both page rendering and atomic admission use this decision. The caller
 -- supplies only currently offered, upcoming slots; this store owns seats and
@@ -394,7 +475,7 @@ occupiedSlotIds store = do
 -- invitation and attribution never change, and saved promises still resume.
 availableInvitationSlots :: BookingStore -> [SlotSpec] -> Int -> InvitationToken -> IO (Either HoldError [SlotSpec])
 availableInvitationSlots store slots maxWeekly token = do
-  BookingData ts _ holds invitations <- readMVar (bsVar store)
+  BookingData _ ts _ holds invitations <- readMVar (bsVar store)
   pure $ case registryLookupToken invitations token of
     Nothing -> Left (HoldInvitationError InvitationNotFound)
     Just invitation
@@ -428,18 +509,19 @@ reservationCapacity ts holds slots maxWeekly seats =
          need = if seats == "all" then slotCap slot else seatCount seats
          weekAtCap = maxWeekly > 0 && M.findWithDefault 0 (mondayOf (slotDate slot)) weekCounts >= maxWeekly
       in if
+     | classCancelled ts (slotIdOf slot) -> Left HoldSlotUnknown
      | (seats == "all" && taken > 0) || need > slotCap slot - taken -> Left HoldSlotFull
      | taken == 0 && weekAtCap -> Left HoldWeekFull
      | otherwise -> Right ()
 
 lookupCheckoutHold :: BookingStore -> Text -> IO (Maybe CheckoutHold)
 lookupCheckoutHold store code = do
-  BookingData _ _ holds _ <- readMVar (bsVar store)
+  BookingData _ _ _ holds _ <- readMVar (bsVar store)
   pure (lookup code [(chCode h, h) | h <- holds])
 
 listPendingCheckoutHolds :: BookingStore -> IO [CheckoutHold]
 listPendingCheckoutHolds store = do
-  BookingData _ _ holds _ <- readMVar (bsVar store)
+  BookingData _ _ _ holds _ <- readMVar (bsVar store)
   pure (filter activeHold holds)
 
 -- | Hold places before making the external checkout call. The caller resolves
@@ -461,7 +543,7 @@ beginInvitationCheckout :: BookingStore -> [SlotSpec] -> Int -> Text -> Invitati
 beginInvitationCheckout store slots maxWeekly code token requestedSlot priceId product' expiry = do
   now <- iso8601Now
   epoch <- floor <$> getPOSIXTime
-  modifyData store $ \old@(BookingData ts _ holds invitations) ->
+  modifyData store $ \old@(BookingData _ ts _ holds invitations) ->
     case registryLookupToken invitations token of
       Nothing -> (old, Left (HoldInvitationError InvitationNotFound))
       Just invitation
@@ -487,7 +569,7 @@ beginInvitationCheckout store slots maxWeekly code token requestedSlot priceId p
 data TargetChoice = TicketChoice | SlotChoice !Text
 
 admitCheckout :: Text -> Integer -> [SlotSpec] -> Int -> Text -> TargetChoice -> Text -> Text -> Text -> Price -> Integer -> Maybe InvitationAttribution -> BookingData -> (BookingData, Either HoldError CheckoutHold)
-admitCheckout now epoch slots maxWeekly code choice priceId product' seats price' expiry attribution old@(BookingData ts emails holds invitations) =
+admitCheckout now epoch slots maxWeekly code choice priceId product' seats price' expiry attribution old@(BookingData policy ts emails holds invitations) =
   let reject err = (old, Left err)
       sameTarget h = case (choice, chTarget h) of
         (TicketChoice, TransferableTicket) -> True
@@ -503,7 +585,7 @@ admitCheckout now epoch slots maxWeekly code choice priceId product' seats price
        | not (matching h) -> reject HoldConflict
        | chState h == HoldReleased -> reject HoldAlreadyReleased
        | otherwise -> (old, Right h)
-     [] | any ((== code) . tkCode) ts -> reject HoldConflict
+     [] | any (\t -> tkCode t == code || reservedReplacement (tkCancellation t) == Just code) ts -> reject HoldConflict
      [] -> case selected of
        Left err -> reject err
        Right target -> case checkedHoldFields CheckoutRequestV2 code target priceId product' seats price' attribution of
@@ -515,16 +597,16 @@ admitCheckout now epoch slots maxWeekly code choice priceId product' seats price
                Right () ->
                  let canonical = case target of TransferableTicket -> TransferableTicket; DatedClass slot -> DatedClass slot {slotTaken = 0}
                      h = CheckoutHold code canonical priceId product' seats price' now expiry HoldCreating attribution CheckoutRequestV2
-                  in (BookingData ts emails (holds <> [h]) invitations, Right h)
+                  in (BookingData policy ts emails (holds <> [h]) invitations, Right h)
 
 -- | The adapter has received a successful Stripe create/retrieve response.
 -- A concurrent payment event may already have confirmed the hold; attachment
 -- then leaves the confirmed result intact. Session capabilities stay private.
 attachCheckoutSession :: BookingStore -> Text -> Text -> Text -> IO (Either HoldError CheckoutHold)
-attachCheckoutSession store code sessionId redirectUrl = modifyData store $ \old@(BookingData ts emails holds invitations) ->
+attachCheckoutSession store code sessionId redirectUrl = modifyData store $ \old@(BookingData policy ts emails holds invitations) ->
   let reject err = (old, Left err)
       otherSession h = chCode h /= code && case chState h of HoldCheckout ident _ -> ident == sessionId; _ -> False
-      publish h = (BookingData ts emails (replaceHold h holds) invitations, Right h)
+      publish h = (BookingData policy ts emails (replaceHold h holds) invitations, Right h)
    in if not (validReference "cs_" sessionId) || not ("https://" `T.isPrefixOf` redirectUrl) || T.length redirectUrl > 4096 || T.any isControl redirectUrl
         then reject (HoldInvalidInput "Stripe returned an invalid checkout reference")
         else if any otherSession holds then reject HoldConflict
@@ -546,7 +628,7 @@ attachCheckoutSession store code sessionId redirectUrl = modifyData store $ \old
 confirmCheckoutHold :: BookingStore -> Text -> Text -> Price -> IO (Either HoldError (Ticket, Bool))
 confirmCheckoutHold store code paymentRef paidPrice = do
   now <- iso8601Now
-  modifyData store $ \old@(BookingData ts emails holds invitations) ->
+  modifyData store $ \old@(BookingData policy ts emails holds invitations) ->
     let reject err = (old, Left err)
      in case [h | h <- holds, chCode h == code] of
        [] -> reject HoldNotFound
@@ -562,11 +644,11 @@ confirmCheckoutHold store code paymentRef paidPrice = do
              _ | any (\t -> tkCode t == code || tkPaymentRef t == paymentRef) ts -> reject HoldConflict
              _ ->
                let redemption = fmap (\slot -> Redemption (slotIdOf slot) "" now Nothing) (checkoutSlot h)
-                   ticket = Ticket code (chProduct h) paymentRef now (chSeats h) redemption []
+                   ticket = Ticket code (chProduct h) paymentRef now (chSeats h) redemption [] Attending
                    messages = [bookingDelivery now ticket red slot recipient | emailsEnabled emails, recipient <- emailsRecipients emails, Just red <- [redemption], Just slot <- [checkoutSlot h]]
                    emails' = emails {emailsDeliveries = emailsDeliveries emails <> messages}
                    h' = h {chState = HoldConfirmed paymentRef}
-                in (BookingData (ts <> [ticket]) emails' (replaceHold h' holds) invitations, Right (ticket, True))
+                in (BookingData policy (ts <> [ticket]) emails' (replaceHold h' holds) invitations, Right (ticket, True))
 
 ticketMatchesTarget :: CheckoutHold -> Ticket -> Bool
 ticketMatchesTarget hold ticket = tkSeats ticket == chSeats hold && case chTarget hold of
@@ -585,24 +667,24 @@ releaseCheckoutHold store code = modifyHold store code $ \h -> case chState h of
 -- This does not affect payment, capacity, redemption identity or past messages.
 setPreferredName :: BookingStore -> Text -> Text -> IO (Either HoldError Ticket)
 setPreferredName store code name =
-  modifyData store $ \old@(BookingData ts emails holds invitations) ->
+  modifyData store $ \old@(BookingData policy ts emails holds invitations) ->
     let reject err = (old, Left err)
         chosen = T.strip name
      in if T.length chosen > 100 || T.any isControl chosen
           then reject (HoldInvalidInput "the preferred name must be at most 100 characters without control characters")
           else case [t | t <- ts, tkCode t == code] of
-            [t] | Just red <- tkRedemption t ->
+            [t] | tkCancellation t == Attending, Just red <- tkRedemption t ->
               let t' = t {tkRedemption = Just red {redName = chosen}}
-               in (BookingData (replaceTicket t' ts) emails holds invitations, Right t')
+               in (BookingData policy (replaceTicket t' ts) emails holds invitations, Right t')
             _ -> reject HoldTicketNotConfirmed
 
 modifyHold :: BookingStore -> Text -> (CheckoutHold -> Either HoldError CheckoutHold) -> IO (Either HoldError CheckoutHold)
-modifyHold store code change = modifyData store $ \old@(BookingData ts emails holds invitations) ->
+modifyHold store code change = modifyData store $ \old@(BookingData policy ts emails holds invitations) ->
   case [h | h <- holds, chCode h == code] of
     [] -> (old, Left HoldNotFound)
     h : _ -> case change h of
       Left err -> (old, Left err)
-      Right h' -> (BookingData ts emails (replaceHold h' holds) invitations, Right h')
+      Right h' -> (BookingData policy ts emails (replaceHold h' holds) invitations, Right h')
 
 replaceHold :: CheckoutHold -> [CheckoutHold] -> [CheckoutHold]
 replaceHold h' = map (\h -> if chCode h == chCode h' then h' else h)
@@ -639,16 +721,28 @@ scopeMatches _ _ _ = False
 -- it already made. Returns the ticket and whether this call created it; a
 -- code already held by a DIFFERENT payment is refused (never reassigned).
 issueTicket :: BookingStore -> Text -> Text -> Text -> Text -> IO (Either Text (Ticket, Bool))
-issueTicket store paymentRef code product' seats = do
+issueTicket store paymentRef code product' seats = issuePurchased store paymentRef code (Left (product', seats))
+
+issueReplacement :: BookingStore -> Text -> Text -> Price -> IO (Either Text (Ticket, Bool))
+issueReplacement store paymentRef code paid = issuePurchased store paymentRef code (Right paid)
+
+issuePurchased :: BookingStore -> Text -> Text -> Either (Text, Text) Price -> IO (Either Text (Ticket, Bool))
+issuePurchased store paymentRef code terms = do
   now <- iso8601Now
-  modifyData store $ \old@(BookingData ts emails holds invitations) ->
+  modifyData store $ \old@(BookingData policy ts emails holds invitations) ->
     let unchanged result = (old, result)
+        offers = [(r,t) | t <- ts, r <- case tkCancellation t of PreparingLink x -> [x]; CompensationLink x _ -> [x]; _ -> [], replacementCode r == code]
+        entitlement = case (terms, offers) of
+          (Left original, []) -> Just original
+          (Right paid, [(r,t)]) | replacementPrice r == paid -> Just (tkProduct t, tkSeats t)
+          _ -> Nothing
      in
     case ([t | t <- ts, tkPaymentRef t == paymentRef], [t | t <- ts, tkCode t == code]) of
-      (t : _, _) -> unchanged (Right (t, False))
+      (t : _, _) | tkCode t == code -> unchanged (Right (t, False))
+      (_ : _, _) -> unchanged (Left "The payment has a different saved ticket reference.")
       ([], _ : _) -> unchanged (Left "This ticket code already belongs to another payment.")
       ([], []) | any ((== code) . chCode) holds -> unchanged (Left "This checkout has a saved purchase promise and must be confirmed atomically.")
-      ([], []) ->
+      ([], []) | Just (product', seats) <- entitlement ->
         let t =
               Ticket
                 { tkCode = code
@@ -658,8 +752,10 @@ issueTicket store paymentRef code product' seats = do
                 , tkSeats = normSeats seats
                 , tkRedemption = Nothing
                 , tkNotesSent = []
+                , tkCancellation = Attending
                 }
-         in (BookingData (ts <> [t]) emails holds invitations, Right (t, True))
+         in (BookingData policy (ts <> [t]) emails holds invitations, Right (t, True))
+      _ -> unchanged (Left "Payment does not match the replacement ticket offer. Check the payment amount and ticket reference in Stripe.")
   where
     normSeats s
       | T.toLower (T.strip s) == "all" = "all"
@@ -673,10 +769,10 @@ issueTicket store paymentRef code product' seats = do
 redeemTicket :: BookingStore -> [SlotSpec] -> Int -> Text -> Text -> Text -> IO (Either RedeemError Ticket)
 redeemTicket store slots maxWeekly code name slotId = do
   now <- iso8601Now
-  modifyData store $ \(BookingData ts emails holds invitations) ->
+  modifyData store $ \(BookingData policy ts emails holds invitations) ->
     let norm = T.toUpper (T.filter (/= '-') (T.strip code))
         matches t = T.toUpper (T.filter (/= '-') (tkCode t)) == norm
-        unchanged result = (BookingData ts emails holds invitations, result)
+        unchanged result = (BookingData policy ts emails holds invitations, result)
      in case [t | t <- ts, matches t] of
           [] -> unchanged (Left CodeNotFound)
           (t : _)
@@ -695,6 +791,7 @@ redeemTicket store slots maxWeekly code name slotId = do
                           maxWeekly > 0
                             && occupiedWeekSessions ts holds slots (mondayOf (slotDate s)) >= maxWeekly
                      in if
+                          | classCancelled ts slotId -> unchanged (Left SlotUnknown)
                           | tkSeats t == "all" && taken > 0 -> unchanged (Left SlotFull)
                           | need > free -> unchanged (Left SlotFull)
                           | opensSession && weekAtCap -> unchanged (Left WeekFull)
@@ -705,7 +802,7 @@ redeemTicket store slots maxWeekly code name slotId = do
                                     [ bookingDelivery now t' red s recipient
                                     | emailsEnabled emails, recipient <- emailsRecipients emails ]
                                   emails' = emails {emailsDeliveries = emailsDeliveries emails <> messages}
-                               in (BookingData (replaceTicket t' ts) emails' holds invitations, Right t')
+                               in (BookingData policy (replaceTicket t' ts) emails' holds invitations, Right t')
 
 -- | Record the created calendar event id on a redeemed ticket.
 setEventId :: BookingStore -> Text -> Text -> IO ()
@@ -750,12 +847,12 @@ isTicketCode code =
 -- (an abandoned checkout simply never becomes a ticket).
 newTicketCode :: BookingStore -> IO Text
 newTicketCode store = do
-  BookingData ts _ holds _ <- readMVar (bsVar store)
+  BookingData _ ts _ holds _ <- readMVar (bsVar store)
   let go = do
         bytes <- getRandomBytes 8 :: IO BS.ByteString
         let chars = map pick (BS.unpack bytes)
             code = T.pack (take 4 chars) <> "-" <> T.pack (take 4 (drop 4 chars))
-        if any ((== code) . tkCode) ts || any ((== code) . chCode) holds then go else pure code
+        if any (\t -> tkCode t == code || reservedReplacement (tkCancellation t) == Just code) ts || any ((== code) . chCode) holds then go else pure code
   go
   where
     alphabet = "23456789ABCDEFGHJKMNPQRSTVWXYZ" :: String
@@ -771,8 +868,8 @@ iso8601Now = do
 -- ---------------------------------------------------------------------------
 
 modifyStore :: BookingStore -> ([Ticket] -> ([Ticket], Either e a)) -> IO (Either e a)
-modifyStore store f = modifyData store $ \(BookingData ts emails holds invitations) ->
-  let (ts', result) = f ts in (BookingData ts' emails holds invitations, result)
+modifyStore store f = modifyData store $ \(BookingData policy ts emails holds invitations) ->
+  let (ts', result) = f ts in (BookingData policy ts' emails holds invitations, result)
 
 modifyData :: BookingStore -> (BookingData -> (BookingData, Either e a)) -> IO (Either e a)
 modifyData store f =
@@ -799,12 +896,14 @@ saveTickets path state = do
 -- ---------------------------------------------------------------------------
 
 bookingDataToJSON :: BookingData -> JSON
-bookingDataToJSON (BookingData ts emails holds invitations) = JObj $
+bookingDataToJSON (BookingData policy ts emails holds invitations) = JObj $
+  [("cancellationDiscountPercent", JNum (fromIntegral (discountPercent policy))) | policy /= defaultDiscount] <>
   [("tickets", JArr (map ticketToJSON ts)), ("reservationEmails", emailsToJSON emails), ("checkoutHolds", JArr (map holdToJSON holds))] <>
   [("invitations", invitationRegistryToJSON invitations) | not (null (registryInvitations invitations))]
 
 bookingDataFromJSON :: JSON -> Either String BookingData
 bookingDataFromJSON v = do
+  policy <- maybe (Right defaultDiscount) parseDiscount (v .:? "cancellationDiscountPercent")
   tickets <- ticketsFromJSON v
   emails <- case v .:? "reservationEmails" of
     Nothing -> Right emptyReservationEmails
@@ -822,8 +921,11 @@ bookingDataFromJSON v = do
     then Left "bookings: a checkout session belongs to multiple holds; refusing ambiguous payment ownership"
     else pure ()
   mapM_ (validateHeldTicket tickets) holds
+  let codes = mapMaybe (reservedReplacement . tkCancellation) tickets
+  if length codes /= S.size (S.fromList codes) || any ((`elem` codes) . chCode) holds
+    then Left "Replacement ticket references must be unique and separate from dated checkouts" else Right ()
   mapM_ (validateInvitationAttribution invitations) holds
-  Right (BookingData tickets emails holds invitations)
+  Right (BookingData policy tickets emails holds invitations)
 
 validateInvitationAttribution :: InvitationRegistry -> CheckoutHold -> Either String ()
 validateInvitationAttribution invitations hold = case chInvitation hold of
@@ -841,11 +943,11 @@ validateHeldTicket tickets h = case chState h of
   _ -> Right ()
 
 readReservationEmails :: BookingStore -> IO ReservationEmails
-readReservationEmails store = do BookingData _ emails _ _ <- readMVar (bsVar store); pure emails
+readReservationEmails store = do BookingData _ _ emails _ _ <- readMVar (bsVar store); pure emails
 
 modifyEmails :: BookingStore -> (ReservationEmails -> (ReservationEmails, a)) -> IO a
 modifyEmails store f = do
-  result <- modifyData store $ \(BookingData ts emails holds invitations) -> let (next, value) = f emails in (BookingData ts next holds invitations, Right value)
+  result <- modifyData store $ \(BookingData policy ts emails holds invitations) -> let (next, value) = f emails in (BookingData policy ts next holds invitations, Right value)
   either (const (fail "Unexpected reservation email store rejection")) pure result
 
 configureReservationEmails :: BookingStore -> Bool -> [Mailbox] -> IO ()
@@ -862,16 +964,17 @@ bookingDelivery now ticket red slot recipient =
 queueMissingReservationEmails :: BookingStore -> [SlotSpec] -> Text -> IO (Either Text Int)
 queueMissingReservationEmails store slots code = do
   now <- iso8601Now
-  modifyData store $ \old@(BookingData tickets emails holds invitations) ->
+  modifyData store $ \old@(BookingData policy tickets emails holds invitations) ->
     let reject why = (old, Left why)
      in if not (emailsEnabled emails) || null (emailsRecipients emails)
           then reject "Enable reservation notifications and save recipients first. No email was queued."
           else case [t | t <- tickets, tkCode t == code] of
+            [t] | tkCancellation t /= Attending -> reject "This class was cancelled. No reservation notification was queued."
             [t] | Just red <- tkRedemption t -> case [s | s <- slots, slotIdOf s == redSlotId red] of
               s : _ ->
                 let existing = map deliveryId (emailsDeliveries emails)
                     missing = [d | recipient <- emailsRecipients emails, let d = bookingDelivery now t red s recipient, deliveryId d `notElem` existing]
-                 in (BookingData tickets emails {emailsDeliveries = emailsDeliveries emails <> missing} holds invitations, Right (length missing))
+                 in (BookingData policy tickets emails {emailsDeliveries = emailsDeliveries emails <> missing} holds invitations, Right (length missing))
               [] -> reject "The reserved class is no longer defined. Restore it before sending a notification."
             _ -> reject "No redeemed ticket matches that code. No email was queued."
 
@@ -917,6 +1020,7 @@ ticketToJSON t =
     , ("seats", JStr (T.unpack (tkSeats t)))
     , ("notesSent", JArr [JStr (T.unpack n) | n <- tkNotesSent t])
     ]
+      <> [("cancellation", cancellationJSON c) | let c = tkCancellation t, c /= Attending]
       <> case tkRedemption t of
         Nothing -> []
         Just r ->
@@ -929,6 +1033,40 @@ ticketToJSON t =
                 ]
             )
           ]
+
+cancellationJSON :: Cancellation -> JSON
+cancellationJSON c = case c of
+  Attending -> JStr "attending"
+  AwaitingRefund -> JStr "awaiting-refund"
+  PreparingLink r -> offer r []
+  CompensationLink r url -> offer r [("url", JStr (T.unpack url))]
+  where offer (Replacement code (Price (Cents amount) cur) epoch reduction) fields = JObj
+          ([("code", JStr (T.unpack code)), ("amount", JNum (fromIntegral amount)), ("currency", JStr (T.unpack (currencyCode cur))), ("preparedAt", JStr (show epoch)),
+            ("extraDiscount", maybe JNull (JNum . fromIntegral . discountPercent) reduction)] <> fields)
+
+parseDiscount :: JSON -> Either String Discount
+parseDiscount (JNum n) | n >= 0 && n <= 99 && fromInteger (round n) == n = Right (Discount (round n))
+parseDiscount _ = Left "The cancellation discount must be a whole percentage between 0 and 99"
+
+parseCancellation :: JSON -> Either String Cancellation
+parseCancellation (JStr "awaiting-refund") = Right AwaitingRefund
+parseCancellation obj@JObj{} = do
+  let field k = T.pack <$> (jstr =<< obj .: k)
+  code <- field "code"
+  cur <- field "currency" >>= maybe (Left "Unknown replacement currency") Right . currencyOfCode
+  amount <- case obj .:? "amount" of
+    Just (JNum n) | n >= 1 && n <= 99999999 && fromInteger (round n) == n -> Right (round n)
+    _ -> Left "Invalid replacement price"
+  epoch <- field "preparedAt" >>= \v -> case reads (T.unpack v) of
+    [(n,"")] | n > 0 -> Right n
+    _ -> Left "Invalid replacement creation time"
+  reduction <- obj .: "extraDiscount" >>= \v -> if v == JNull then Right Nothing else Just <$> parseDiscount v
+  let r = Replacement code (Price (Cents amount) cur) epoch reduction
+  if not (isTicketCode code) then Left "Invalid replacement ticket reference" else case obj .:? "url" of
+    Nothing -> Right (PreparingLink r)
+    Just (JStr url) | validPaymentLink (T.pack url) -> Right (CompensationLink r (T.pack url))
+    _ -> Left "Invalid Stripe compensation link"
+parseCancellation _ = Left "Unknown cancellation state"
 
 ticketFromJSON :: JSON -> Either String Ticket
 ticketFromJSON v = do
@@ -956,6 +1094,8 @@ ticketFromJSON v = do
             Just (JStr s) -> Just (T.pack s)
             _ -> Nothing
       pure (Just (Redemption slotId name rc ev))
+  cancellation <- maybe (Right Attending) parseCancellation (v .:? "cancellation")
+  if cancellation /= Attending && red == Nothing then Left "A cancelled ticket must retain its original reservation" else Right ()
   pure
     Ticket
       { tkCode = code
@@ -965,6 +1105,7 @@ ticketFromJSON v = do
       , tkSeats = seats
       , tkRedemption = red
       , tkNotesSent = notes
+      , tkCancellation = cancellation
       }
   where
     txt o k = T.pack <$> (jstr =<< o .: k)

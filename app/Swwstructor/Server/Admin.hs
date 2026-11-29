@@ -49,7 +49,7 @@ import Swwstructor.Content
   , slotIdOf
   )
 import Swwstructor.Plugins.StripeCatalog (CatalogItem (..))
-import Swwstructor.Server.Booking (Redemption (..), Ticket (..), takenFor)
+import Swwstructor.Server.Booking (Redemption (..), Ticket (..), takenFor, Cancellation(..), classCancelled, Discount, discountPercent, replacementPrice, offerExplanation)
 import Swwstructor.Server.ReservationEmail
 import Swwstructor.Server.Media (MediaEntry (..))
 import Swwstructor.Server.Venues (Venue (..))
@@ -60,12 +60,13 @@ import Swwstructor.Money
   , Currency (EUR, GBP, JPY, USD)
   , Price (Price)
   , centsInt
+  , formatPrice
   , currencyCode
   , currencyOfCode
   , priceCurrency
   )
 import Swwstructor.Server.SecretStore
-  ( SecretBundle
+  ( secretText, SecretBundle
       ( sbGoogleClientId
       , sbGoogleClientSecret
       , sbGoogleRefreshToken
@@ -842,8 +843,8 @@ stripePage baseUrl site catalog bundle fl =
 -- each reservation on the staff calendar. A ticket shows only its code, what
 -- was bought, and the name the student chose — the site holds nothing else
 -- about them (who paid lives in Stripe).
-bookingsPage :: [Ticket] -> S.Set Text -> [SlotSpec] -> SecretBundle -> ReservationEmails -> Text -> Maybe Text -> Html
-bookingsPage tickets occupied slots bundle emails csrf fl =
+bookingsPage :: [Ticket] -> S.Set Text -> Discount -> [SlotSpec] -> SecretBundle -> ReservationEmails -> Text -> Maybe Text -> Html
+bookingsPage tickets occupied discount slots bundle emails csrf fl =
   adminDoc "Bookings" $
     htmlConcat
       [ topbar
@@ -854,6 +855,11 @@ bookingsPage tickets occupied slots bundle emails csrf fl =
             , emailCard
             , slotsCard
             , ticketsCard
+            , elAttr "details" [("class","card")] (el "summary" (esc "Cancellation discount") <>
+                elAttr "form" [("method","post"),("action","/admin/bookings/discount")] (
+                  csrfField <> el "p" (esc "Discounted buyers keep the price they paid. This setting applies when you prepare a new flexiticket for a full-price buyer.")
+                  <> el "label" (esc "Full-price buyer discount (%) " <> voidElAttr "input" [("type","number"),("name","percent"),("min","0"),("max","99"),("required","required"),("value",T.pack (show (discountPercent discount)))])
+                  <> elAttr "button" [("type","submit")] (esc "Save discount")))
             , googleCard
             ]
       ]
@@ -914,7 +920,12 @@ bookingsPage tickets occupied slots bundle emails csrf fl =
                     | s <- nub slots
                     ]
     slotActions s
-      | S.member (slotIdOf s) occupied = esc (if takenFor tickets s > 0 then "Tickets reserved" else "Checkout in progress")
+      | classCancelled tickets (slotIdOf s) = esc "Cancelled · see ticket refunds below"
+      | takenFor tickets s > 0 = el "details" (el "summary" (esc "Cancel sold class") <>
+          elAttr "form" [("method","post"),("action","/admin/bookings/cancel-sold")] (
+            csrfField <> hidden "slot" (slotIdOf s) <> el "p" (esc "Close this date to bookings and cancel every reservation for it. You will refund each buyer in Stripe.")
+            <> elAttr "button" [("type","submit")] (esc "Confirm and review refunds")))
+      | S.member (slotIdOf s) occupied = esc "Checkout in progress"
       | otherwise =
           let form action fields = elAttr "form" [("method", "post"), ("action", "/admin/bookings/slot")] $
                 csrfField <> hidden "slot" (slotIdOf s) <> hidden "action" action <> fields
@@ -930,7 +941,7 @@ bookingsPage tickets occupied slots bundle emails csrf fl =
             then elAttr "p" [("class", "muted")] (esc "No tickets yet. A ticket is issued automatically the moment a checkout is paid.")
             else
               elAttr "table" [("class", "plist")] $
-                elAttr "tr" [] (el "th" (esc "Code") <> el "th" (esc "Ticket") <> el "th" (esc "Reserved as") <> el "th" (esc "Calendar") <> el "th" (esc "Notification"))
+                elAttr "tr" [] (el "th" (esc "Code") <> el "th" (esc "Ticket") <> el "th" (esc "Reserved as") <> el "th" (esc "Calendar") <> el "th" (esc "Notification or refund"))
                   <> htmlConcat (map ticketRow tickets)
     ticketRow t =
       elAttr "tr" [] $
@@ -939,16 +950,30 @@ bookingsPage tickets occupied slots bundle emails csrf fl =
           <> el "td" (case tkRedemption t of
                         Nothing -> elAttr "span" [("class", "pill off")] (esc "not scheduled")
                         Just r -> esc (redName r <> " — " <> slotLabelOf (redSlotId r)))
-          <> el "td" (case tkRedemption t >>= redEventId of
+          <> el "td" (if tkCancellation t /= Attending then esc "Cancelled" else case tkRedemption t >>= redEventId of
                         Just _ -> elAttr "span" [("class", "pill on")] (esc "invited")
                         Nothing
                           | Just _ <- tkRedemption t -> elAttr "span" [("class", "pill off")] (esc "pending")
                           | otherwise -> esc "\x2014")
-          <> el "td" (case tkRedemption t of
+          <> el "td" (if tkCancellation t /= Attending then refundActions t else case tkRedemption t of
               Just _ -> elAttr "form" [("method", "post"), ("action", "/admin/reservation-emails/booking")] $
                 csrfField <> hidden "ticket" (tkCode t) <> elAttr "button" [("type", "submit")] (esc "Send missing notifications")
                 <> elAttr "p" [("class", "hint")] (esc "Only recipients without a delivery record. Existing emails are not repeated.")
               Nothing -> esc "Not reserved")
+    refundActions t =
+      let ref = tkPaymentRef t
+          mode = if maybe False (T.isInfixOf "_test_" . secretText) (sbStripeSk bundle) then "test/" else ""
+          stripe = "https://dashboard.stripe.com/" <> mode <>
+            (if "pi_" `T.isPrefixOf` ref then "payments/" else "search?query=") <> ref
+          verify label = elAttr "form" [("method","post"),("action","/admin/bookings/refund")] $
+            csrfField <> hidden "ticket" (tkCode t) <> elAttr "button" [("type","submit")] (esc label)
+       in case tkCancellation t of
+         AwaitingRefund -> elAttr "a" [("href",stripe),("target","_blank"),("rel","noreferrer")] (esc "Refund in Stripe")
+           <> el "p" (esc "Issue a full refund in Stripe, then check it here.") <> verify "Check refund and prepare offer"
+         PreparingLink _ -> esc "Refund confirmed." <> verify "Recover compensation link"
+         CompensationLink r url -> el "p" (esc ("Refund confirmed. Share this single-use flexiticket with the buyer. " <> offerExplanation r <> " Price: " <> formatPrice (replacementPrice r)))
+           <> el "label" (esc "Compensation URL " <> voidElAttr "input" [("type","url"),("readonly","readonly"),("value",url)])
+         Attending -> mempty
     googleCard =
       elAttr "div" [("class", "card")] $
         htmlConcat

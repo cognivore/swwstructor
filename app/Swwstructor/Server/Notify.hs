@@ -46,6 +46,7 @@ import Swwstructor.Server.Booking
   ( BookingStore
   , Redemption (..)
   , Ticket (..)
+  , Cancellation (Attending)
   , claimNote
   , listTickets
   , setEventId
@@ -112,6 +113,7 @@ siteMaxWeekly site = maximum (0 : [mw | ScheduleClass _ _ mw _ <- allSectionsOf 
 -- chose and the ticket code; staff are the only attendees.
 ensureReservationSideEffects :: BookingCtx -> Ticket -> IO ()
 ensureReservationSideEffects ctx _ | not (bcCalendarEnabled ctx) = pure ()
+ensureReservationSideEffects _ t | tkCancellation t /= Attending = pure ()
 ensureReservationSideEffects ctx t = case tkRedemption t of
   Nothing -> pure ()
   Just r -> do
@@ -187,7 +189,7 @@ announceVenues ctx today = do
   tickets <- listTickets (bcStore ctx)
   slots <- bcSlots ctx
   venues <- bcVenues ctx
-  mapM_ (announceOne slots venues) tickets
+  mapM_ (announceOne slots venues) (filter ((== Attending) . tkCancellation) tickets)
   where
     announceOne slots venues t = case tkRedemption t of
       Just r
