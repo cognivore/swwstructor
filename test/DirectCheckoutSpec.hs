@@ -193,6 +193,26 @@ exercise dir = do
   check "forged signed-attempt cookies cannot reserve places" (status forged == 400)
   ordinaryCookie <- newCookie
   let ordinaryCode = codeOf ordinaryCookie
+  staffLogin <- request methodPost "/admin/login" [(hContentType, "application/x-www-form-urlencoded")] (form [("password", "fixture-password")])
+  let staff = maybe "" (BC.takeWhile (/= ';')) (lookup "Set-Cookie" (simpleHeaders staffLogin))
+  managePage <- request methodGet "/admin/bookings" [("Cookie", staff)] ""
+  let editSlot cookie csrf action s date = request methodPost "/admin/bookings/slot"
+        [("Cookie", cookie), (hContentType, "application/x-www-form-urlencoded")]
+        (form [("csrf", csrf), ("slot", slotIdOf s), ("action", action), ("date", date)])
+      manage = editSlot staff (tokenOf managePage)
+      moved = past {slotDate = "2031-01-11"}
+  unauthorized <- editSlot "" (tokenOf managePage) "cancel" past ""
+  badToken <- editSlot staff "wrong" "cancel" past ""
+  invalidDate <- manage "move" past "2031-02-30"
+  collision <- manage "move" past (slotDate first)
+  check "date management verifies admin, form token, calendar date and conflicts"
+    (map status [unauthorized, badToken, invalidDate, collision] == [302,403,400,409])
+  changed <- manage "move" past (slotDate moved)
+  afterMove <- get "/classes"
+  check "moving a class publishes its new date across schedule sections" (status changed == 303 && slotIdOf moved `T.isInfixOf` textOf afterMove)
+  cancelledSlot <- manage "cancel" moved ""
+  staleCheckout <- book ordinaryCookie moved single
+  check "cancelled date cannot be purchased from a stale class card" (status cancelledSlot == 303 && status staleCheckout == 400)
   stalePrice <- request methodPost "/book" [("Cookie", ordinaryCookie), (hContentType, "application/x-www-form-urlencoded")]
     (form [("slot", slotIdOf first), ("price", "price_single"), ("expectedAmount", "1"), ("expectedCurrency", "gbp")])
   check "a stale or forged browser price is refused before Stripe" (status stalePrice == 409)
@@ -217,6 +237,8 @@ exercise dir = do
   check "catalogue uncertainty creates no holds" . null =<< listPendingCheckoutHolds bookings
   writeIORef items (Right [single, double, paused])
   bought <- book ordinaryCookie first single
+  heldEdit <- manage "cancel" first ""
+  check "unconfirmed Stripe checkout protects the original date" (status heldEdit == 409)
   check "one POST reaches Stripe for the selected class" (status bought == 303 && maybe False (BS.isPrefixOf "https://checkout.stripe.com/") (lookup hLocation (simpleHeaders bought)))
   checkDatedLine ordinaryCode single "8000" "1 person"
   repeated <- book ordinaryCookie first single
@@ -234,6 +256,8 @@ exercise dir = do
   replay <- signed (payment ordinaryCode "pi_single" 8000)
   check "payment webhook automatically redeems once without a browser return" (status paid == 200 && status replay == 200)
   tickets <- listTickets bookings
+  soldEdit <- manage "move" first "2031-03-01"
+  check "a paid class cannot be moved as an empty date" (status soldEdit == 409)
   check "paid webhook produced one ordinary redeemed ticket" (case tickets of
     [ticket] -> maybe False ((== slotIdOf first) . redSlotId) (tkRedemption ticket)
     _ -> False)

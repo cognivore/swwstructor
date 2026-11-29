@@ -180,7 +180,7 @@ exercise dir = do
   check "one private message per recipient, with reservation details" (length (emailsDeliveries queued) == 2 && all (\d -> all (`T.isInfixOf` deliveryBody d) ["PQRS-6789", "2027-01-13", "Places reserved: 2", "Preferred name: Fixture"] && "2 places reserved" `T.isPrefixOf` deliverySubject d) (emailsDeliveries queued))
   currentTickets <- listTickets lessons
   let doubleTickets = filter ((== "PQRS-6789") . tkCode) currentTickets
-      doublePage = renderHtml (bookingsPage doubleTickets [slot] emptyBundle queued csrf Nothing)
+      doublePage = renderHtml (bookingsPage doubleTickets mempty [slot] emptyBundle queued csrf Nothing)
   check "a double ticket occupies and displays two places" (takenFor doubleTickets slot == 2 && "2 booked / 8 places" `T.isInfixOf` doublePage)
   combinedPage <- request methodGet "/admin/bookings" [("Cookie", cookie)] ""
   check "admin sums places across different ticket sizes" ("3 booked / 8 places" `T.isInfixOf` bodyText combinedPage)

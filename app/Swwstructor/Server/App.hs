@@ -24,6 +24,7 @@ import Data.IORef (IORef, atomicModifyIORef', modifyIORef', readIORef)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
+import qualified Data.Set as S
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.List (sortOn, nub)
 import Data.Text (Text)
@@ -33,7 +34,8 @@ import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.Encoding as TLE
 import Data.Time.Clock (UTCTime (..), getCurrentTime, addUTCTime)
-import Data.Time.Calendar (fromGregorian, toGregorian, addDays)
+import Data.Time.Calendar (Day, fromGregorian, toGregorian, addDays)
+import Text.Read (readMaybe)
 import Data.Time.Calendar.WeekDate (toWeekDate)
 import Data.Time.Format (formatTime, defaultTimeLocale)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
@@ -147,10 +149,11 @@ import Swwstructor.Server.Booking
   , queueTestEmail
   , queueMissingReservationEmails
   , retryReservationEmail
-  , CheckoutHold, HoldState (..), HoldError (HoldConflict), CheckoutRequestVersion (..), chRequestVersion, chCode, checkoutSlot, chInvitation, chPriceId, chState, chCreatedAt, chExpiresAt, chSeats
+  , CheckoutHold, HoldState (..), HoldError (HoldConflict, HoldSlotUnknown), CheckoutRequestVersion (..), chRequestVersion, chCode, checkoutSlot, chInvitation, chPriceId, chState, chCreatedAt, chExpiresAt, chSeats
   , beginCheckoutHold, lookupCheckoutHold, bookingAvailability, holdErrorMessage
   , setPreferredName
   , listPendingCheckoutHolds
+  , occupiedSlotIds
   , createInvitation, listInvitations, lookupInvitation, setInvitationEnabled, deleteInvitation
   , beginInvitationCheckout, availableInvitationSlots, listInvitationPurchases, InvitationPurchase (..)
   )
@@ -192,7 +195,7 @@ import Swwstructor.Server.SecretStore
   , saveBundle
   , secretText
   )
-import Swwstructor.Server.Store (SiteStore, modifySite, readSite)
+import Swwstructor.Server.Store (SiteStore, modifySite, readSite, withSite, editSchedule)
 import Swwstructor.Server.PaymentCodes
   ( PaymentCode (..), PaymentCodeStore, newPaymentCode, isPaymentCode
   , lookupPaymentCode, issuePaymentCode, selectPaymentPreview
@@ -483,6 +486,7 @@ swwApp env = do
   post "/admin/theme" (adminGate env (handleThemeSave env))
   get "/admin/stripe" (adminGate env (handleStripe env Nothing))
   get "/admin/bookings" (adminGate env (handleBookings env Nothing))
+  post "/admin/bookings/slot" (reservationEmailGate env (handleSlotEdit env))
   post "/admin/reservation-emails/save" (reservationEmailGate env (handleReservationEmailsSave env))
   post "/admin/reservation-emails/test" (reservationEmailGate env (handleReservationEmailsTest env))
   post "/admin/reservation-emails/retry" (reservationEmailGate env (handleReservationEmailsRetry env))
@@ -636,8 +640,11 @@ handleBook env = do
                       else do
                         venues <- liftIO (bcVenues (aeBookingCtx env))
                         let expiry = floor (utcTimeToPOSIXSeconds now) + 1860
-                            promisedSlots = [s {slotArea = venueLocation venues (slotArea s)} | s <- siteSlots site]
-                        held <- liftIO (try (beginCheckoutHold (aeBookings env) promisedSlots (siteMaxWeekly site) attempt sid pid (ciName item) (ciSeats item) (ciPrice item) expiry))
+                        held <- liftIO $ try $ withSite (aeStore env) $ \live -> do
+                          let promisedSlots = [s {slotArea = venueLocation venues (slotArea s)} | s <- siteSlots live]
+                          if selected /= slotById (siteSlots live) sid || pid `notElem` concat [ps | UpcomingClasses _ _ ps _ _ <- allSectionsOf live]
+                            then pure (Left HoldSlotUnknown)
+                            else beginCheckoutHold (aeBookings env) promisedSlots (siteMaxWeekly live) attempt sid pid (ciName item) (ciSeats item) (ciPrice item) expiry
                         case held of
                           Left (_ :: IOException) -> checkoutMessage env status503 "We couldn't save your checkout" "No payment was started. Please try again shortly." Nothing
                           Right (Left err) -> checkoutMessage env status409 "Choose another class" (holdErrorMessage err) Nothing
@@ -983,7 +990,8 @@ reserveLesson env site code name slotId = do
   else if T.null (T.strip code) || T.null (T.strip name) || T.null slotId
     then oops "Please pick a class and fill in your ticket code and the name you'd like to be called."
     else do
-      res <- liftIO (redeemTicket (aeBookings env) slots (siteMaxWeekly site) code name slotId)
+      res <- liftIO $ withSite (aeStore env) $ \live ->
+        redeemTicket (aeBookings env) (siteSlots live) (siteMaxWeekly live) code name slotId
       case res of
         Left CodeNotFound -> oops "That ticket code was not recognised \x2014 check it against your Stripe receipt (the code looks like XXXX-XXXX). If you have only just paid, give it a minute and try again."
         Left (AlreadyRedeemed r) ->
@@ -1551,12 +1559,12 @@ handleInvitationCheckout env = do
               case currentPrice of
                 Left _ -> checkoutMessage (env {aeAnalytics = Nothing}) status503 "Please try again shortly" "We couldn't check the invitation price. No payment was started." Nothing
                 Right price -> do
-                  site <- currentSite env
                   now <- liftIO getCurrentTime
                   venues <- liftIO (bcVenues (aeBookingCtx env))
-                  let slots = [s {slotArea = venueLocation venues (slotArea s)} | s <- siteSlots site, slotIsUpcoming (aeBookingCtx env) now s]
-                      expiry = floor (utcTimeToPOSIXSeconds now) + 1860
-                  result <- liftIO (tryStorage (beginInvitationCheckout (aeBookings env) slots (siteMaxWeekly site) code (Inv.invitationToken invitation) requestedSlot (ipId price) (ipProduct price) expiry))
+                  result <- liftIO $ tryStorage $ withSite (aeStore env) $ \live -> do
+                    let slots = [s {slotArea = venueLocation venues (slotArea s)} | s <- siteSlots live, slotIsUpcoming (aeBookingCtx env) now s]
+                        expiry = floor (utcTimeToPOSIXSeconds now) + 1860
+                    beginInvitationCheckout (aeBookings env) slots (siteMaxWeekly live) code (Inv.invitationToken invitation) requestedSlot (ipId price) (ipProduct price) expiry
                   case result of
                     Left _ -> checkoutMessage (env {aeAnalytics = Nothing}) status503 "Please try again shortly" "We couldn't save your checkout. No payment was started." Nothing
                     Right (Left err) -> status status409 >> renderInvitation env invitation (Just (case err of
@@ -1736,7 +1744,47 @@ handleBookings env mfl = do
   bundle <- liftIO (loadBundle (aeSecretFile env) (aeMasterKey env))
   emails <- liftIO (readReservationEmails (aeBookings env))
   epoch <- liftIO (readIORef (aeSession env))
-  htmlOf (bookingsPage tickets (siteSlots site) bundle emails (reservationEmailCsrf env epoch) mfl)
+  occupied <- liftIO (occupiedSlotIds (aeBookings env))
+  htmlOf (bookingsPage tickets occupied (siteSlots site) bundle emails (reservationEmailCsrf env epoch) mfl)
+
+data SlotEdit = CancelSlot | MoveSlot Day
+
+handleSlotEdit :: AppEnv -> ActionM ()
+handleSlotEdit env = do
+  sid <- fromMaybe "" <$> formParamMaybe "slot"
+  action <- formParamMaybe "action"
+  date <- fromMaybe "" <$> formParamMaybe "date"
+  let parsed = case action :: Maybe Text of
+        Just "cancel" -> Just CancelSlot
+        Just "move" | Just day <- readMaybe (T.unpack date), T.pack (show day) == date -> Just (MoveSlot day)
+        _ -> Nothing
+  case parsed of
+    Nothing -> status status400 >> handleBookings env (Just "Choose a valid date before moving the class.")
+    Just change -> do
+      result <- liftIO $ editSchedule (aeStore env) $ \site -> do
+        occupied <- occupiedSlotIds (aeBookings env)
+        now <- getCurrentTime
+        pure $ do
+          let slots = siteSlots site
+          slot <- case nub (filter ((== sid) . slotIdOf) slots) of
+            [s] -> Right s
+            _ -> Left "This class is missing or has duplicate dates and times. Check the schedule before editing it."
+          if S.member sid occupied then Left "This class has a reservation or a checkout in progress. The date was kept." else Right ()
+          replacement <- case change of
+            CancelSlot -> Right []
+            MoveSlot day -> do
+              let moved = slot {slotDate = T.pack (show day)}
+                  target = slotIdOf moved
+              if not (slotIsUpcoming (aeBookingCtx env) now moved) then Left "Choose a future class date."
+              else if target `elem` map slotIdOf slots || S.member target occupied then Left "That date and start time are already in use. Choose another date."
+              else Right [moved]
+          let edit (ScheduleClass title intro weekly ss) = ScheduleClass title intro weekly
+                (concatMap (\s -> if slotIdOf s == sid then replacement else [s]) ss)
+              edit other = other
+          Right (mapAllSections edit site)
+      case result of
+        Left why -> status status409 >> handleBookings env (Just why)
+        Right () -> status status303 >> setHeader "Location" "/admin/bookings#slots"
 
 handleCheckouts :: AppEnv -> ActionM ()
 handleCheckouts env = do
@@ -1767,7 +1815,7 @@ reservationEmailGate env action = adminGate env $ do
   epoch <- liftIO (readIORef (aeSession env))
   if maybe False (ctEq (reservationEmailCsrf env epoch)) supplied
     then action
-    else status status403 >> text "This form expired. Reload Bookings and try again. No email settings changed and no email was sent."
+    else status status403 >> text "This form expired. Reload Bookings and try again."
 
 handleReservationEmailsSave :: AppEnv -> ActionM ()
 handleReservationEmailsSave env = do

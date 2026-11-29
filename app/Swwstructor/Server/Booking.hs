@@ -64,6 +64,7 @@ module Swwstructor.Server.Booking
   , lookupCheckoutHold
   , listPendingCheckoutHolds
   , bookingAvailability
+  , occupiedSlotIds
   , setPreferredName
   , readReservationEmails
   , configureReservationEmails
@@ -380,6 +381,11 @@ bookingAvailability store slots = do
   BookingData ts _ holds _ <- readMVar (bsVar store)
   let usage = occupiedUsage ts holds
   pure [s {slotTaken = takenFromUsage usage s} | s <- slots]
+
+occupiedSlotIds :: BookingStore -> IO (S.Set Text)
+occupiedSlotIds store = do
+  BookingData ts _ holds _ <- readMVar (bsVar store)
+  pure (M.keysSet (occupiedUsage ts holds))
 
 -- | Both page rendering and atomic admission use this decision. The caller
 -- supplies only currently offered, upcoming slots; this store owns seats and

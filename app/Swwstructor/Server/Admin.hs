@@ -29,6 +29,8 @@ module Swwstructor.Server.Admin
   ) where
 
 import Data.Maybe (fromMaybe)
+import Data.List (nub)
+import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
 import Swwstructor.Block (AreaFilter (..), BuyTarget (BuyTarget), NavLink (NavLink), compassName, fmtSlotDay, navHref, navLabel)
@@ -840,8 +842,8 @@ stripePage baseUrl site catalog bundle fl =
 -- each reservation on the staff calendar. A ticket shows only its code, what
 -- was bought, and the name the student chose — the site holds nothing else
 -- about them (who paid lives in Stripe).
-bookingsPage :: [Ticket] -> [SlotSpec] -> SecretBundle -> ReservationEmails -> Text -> Maybe Text -> Html
-bookingsPage tickets slots bundle emails csrf fl =
+bookingsPage :: [Ticket] -> S.Set Text -> [SlotSpec] -> SecretBundle -> ReservationEmails -> Text -> Maybe Text -> Html
+bookingsPage tickets occupied slots bundle emails csrf fl =
   adminDoc "Bookings" $
     htmlConcat
       [ topbar
@@ -896,20 +898,31 @@ bookingsPage tickets slots bundle emails csrf fl =
       (s : _) -> fmtSlotDay (slotDate s) <> " " <> slotStart s <> "\x2013" <> slotEnd s <> ", " <> slotArea s
       [] -> sid <> " (slot no longer defined)"
     slotsCard =
-      elAttr "div" [("class", "card")] $
+      elAttr "div" [("class", "card"), ("id", "slots")] $
         el "h2" (esc "Slots on offer")
           <> if null slots
             then elAttr "p" [("class", "muted")] (esc "No slots defined yet \x2014 add a \x201CSchedule a class\x201D section to a page and define slots there.")
             else
               elAttr "table" [("class", "plist")] $
-                elAttr "tr" [] (el "th" (esc "When") <> el "th" (esc "Area") <> el "th" (esc "Booked"))
+                elAttr "tr" [] (el "th" (esc "When") <> el "th" (esc "Area") <> el "th" (esc "Booked") <> el "th" (esc "Manage date"))
                   <> htmlConcat
                     [ elAttr "tr" [] $
                         el "td" (esc (fmtSlotDay (slotDate s) <> " " <> slotStart s <> "\x2013" <> slotEnd s))
                           <> el "td" (esc (slotArea s))
                           <> el "td" (esc (T.pack (show (takenFor tickets s)) <> " booked / " <> T.pack (show (slotCap s)) <> " places"))
-                    | s <- slots
+                          <> el "td" (slotActions s)
+                    | s <- nub slots
                     ]
+    slotActions s
+      | S.member (slotIdOf s) occupied = esc (if takenFor tickets s > 0 then "Tickets reserved" else "Checkout in progress")
+      | otherwise =
+          let form action fields = elAttr "form" [("method", "post"), ("action", "/admin/bookings/slot")] $
+                csrfField <> hidden "slot" (slotIdOf s) <> hidden "action" action <> fields
+           in el "details" (el "summary" (esc "Change date") <> form "move"
+                (el "label" (esc "New date " <> voidElAttr "input" [("type", "date"), ("name", "date"), ("required", "required")])
+                <> elAttr "button" [("type", "submit")] (esc "Move class")))
+              <> el "details" (el "summary" (esc "Cancel class") <> form "cancel"
+                (el "p" (esc "Remove this date from the class schedule?") <> elAttr "button" [("type", "submit")] (esc "Confirm cancellation")))
     ticketsCard =
       elAttr "div" [("class", "card")] $
         el "h2" (esc ("Tickets (" <> T.pack (show (length tickets)) <> ")"))

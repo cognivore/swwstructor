@@ -10,11 +10,13 @@ module Swwstructor.Server.Store
   , storeContentFile
   , newSiteStore
   , readSite
+  , withSite
+  , editSchedule
   , modifySite
   , saveSiteFile
   ) where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar, withMVar)
 import Control.Exception (SomeException, try)
 import qualified Data.ByteString as BS
 import Data.Text (Text)
@@ -61,6 +63,22 @@ loadContentFile path = do
 -- | The current live site.
 readSite :: SiteStore -> IO SiteSpec
 readSite = readMVar . ssVar
+
+-- Admission and schedule edits acquire the site before the booking store.
+-- Never hold this lock during Stripe or calendar network requests.
+withSite :: SiteStore -> (SiteSpec -> IO a) -> IO a
+withSite = withMVar . ssVar
+
+editSchedule :: SiteStore -> (SiteSpec -> IO (Either Text SiteSpec)) -> IO (Either Text ())
+editSchedule store decide = modifyMVar (ssVar store) $ \old -> do
+  candidate <- decide old
+  case candidate of
+    Left reason -> pure (old, Left reason)
+    Right new -> do
+      saved <- saveSiteFile (ssFile store) new
+      pure $ case saved of
+        Left _ -> (old, Left "The schedule could not be saved. The previous dates are still on offer. Check storage and try again.")
+        Right () -> (new, Right ())
 
 -- | Apply a pure edit, persist it, and return the persistence result. The
 -- in-memory site is updated regardless (so the running server reflects the edit
