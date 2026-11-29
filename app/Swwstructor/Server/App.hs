@@ -97,6 +97,7 @@ import Swwstructor.Edit
   , addPage
   , addPartial
   , addSection
+  , appendClass
   , containerTitle
   , deleteListItem
   , deletePage
@@ -122,6 +123,7 @@ import Swwstructor.Server.Admin
   ( adminLoginPage
   , appendGeneratedSlots
   , bookingsPage
+  , ClassDraft(..), emptyClassDraft, parseClassDraft
   , dashboardPage
   , mediaLibraryPage
   , pageEditorPage
@@ -490,7 +492,10 @@ swwApp env = do
   get "/admin/theme" (adminGate env (handleThemeForm env Nothing))
   post "/admin/theme" (adminGate env (handleThemeSave env))
   get "/admin/stripe" (adminGate env (handleStripe env Nothing))
-  get "/admin/bookings" (adminGate env (handleBookings env Nothing))
+  get "/admin/bookings" $ adminGate env $ do
+    created <- queryParamMaybe "created"
+    handleBookings env (if created == Just ("1" :: Text) then Just "Class created." else Nothing)
+  post "/admin/bookings/create" (reservationEmailGate env (handleCreateClass env))
   post "/admin/bookings/slot" (reservationEmailGate env (handleSlotEdit env))
   post "/admin/bookings/cancel-sold" (reservationEmailGate env (handleSoldCancellation env))
   post "/admin/bookings/refund" (reservationEmailGate env (handleRefundCheck env))
@@ -1755,7 +1760,10 @@ handleStripe env mfl = do
   htmlOf (stripePage (aeBaseUrl env) site catalog bundle mfl)
 
 handleBookings :: AppEnv -> Maybe Text -> ActionM ()
-handleBookings env mfl = do
+handleBookings env = renderBookings env emptyClassDraft
+
+renderBookings :: AppEnv -> ClassDraft -> Maybe Text -> ActionM ()
+renderBookings env draft mfl = do
   site <- currentSite env
   tickets <- liftIO (listTickets (aeBookings env))
   bundle <- liftIO (loadBundle (aeSecretFile env) (aeMasterKey env))
@@ -1763,7 +1771,27 @@ handleBookings env mfl = do
   epoch <- liftIO (readIORef (aeSession env))
   occupied <- liftIO (occupiedSlotIds (aeBookings env))
   discount <- liftIO (getDiscount (aeBookings env))
-  htmlOf (bookingsPage tickets occupied discount (siteSlots site) bundle emails (reservationEmailCsrf env epoch) mfl)
+  venues <- liftIO (listVenues (aeVenues env))
+  htmlOf (bookingsPage tickets occupied discount (siteSlots site) venues draft bundle emails (reservationEmailCsrf env epoch) mfl)
+
+handleCreateClass :: AppEnv -> ActionM ()
+handleCreateClass env = do
+  let field key = fromMaybe "" <$> formParamMaybe key
+  draft <- ClassDraft <$> field "date" <*> field "start" <*> field "end" <*> field "area" <*> field "capacity" <*> field "description"
+  case parseClassDraft draft of
+    Left why -> status status400 >> renderBookings env draft (Just why)
+    Right slot -> do
+      result <- liftIO $ editSchedule (aeStore env) $ \site -> do
+        occupied <- occupiedSlotIds (aeBookings env)
+        now <- getCurrentTime
+        let sid = slotIdOf slot
+        pure $ if not (slotIsUpcoming (aeBookingCtx env) now slot) then Left "Choose a future class date and start time."
+          else if S.member sid occupied || any ((== sid) . slotIdOf) (siteSlots site)
+            then Left "That date and start time are already in use. Choose another time."
+            else Right (appendClass slot site)
+      case result of
+        Left why -> status status409 >> renderBookings env draft (Just why)
+        Right () -> status status303 >> setHeader "Location" "/admin/bookings?created=1"
 
 handleDiscount :: AppEnv -> ActionM ()
 handleDiscount env = do

@@ -26,6 +26,7 @@ module Swwstructor.Edit
   , sectionsOf
   , sectionAt
   , addSection
+  , appendClass
   , deleteSection
   , moveSection
   , setSectionAt
@@ -231,6 +232,17 @@ addSection :: Text -> Text -> SiteSpec -> SiteSpec
 addSection path tag site = case blankSection tag of
   Just sec -> overContainer path (<> [sec]) site
   Nothing -> site
+
+-- Public booking cards draw from all schedules, so store a new date just once.
+appendClass :: SlotSpec -> SiteSpec -> SiteSpec
+appendClass slot site = case schedules of
+  (path, i, updated) : _ -> setSectionAt path i updated site
+  [] -> overContainer "/classes" (<> [ScheduleClass (Just "Schedule your class") Nothing 0 [slot]])
+          (addPage "/classes" "Classes" site)
+  where
+    paths = "/classes" : filter (/= "/classes") (map pagePath (sitePages site)) <> map partialPath (partialNames site)
+    schedules = [(path, i, ScheduleClass title intro weekly (slots <> [slot]))
+                | path <- paths, (i, ScheduleClass title intro weekly slots) <- zip [0..] (sectionsOf path site)]
 
 deleteSection :: Text -> Int -> SiteSpec -> SiteSpec
 deleteSection path i = overContainer path (dropIndex i)

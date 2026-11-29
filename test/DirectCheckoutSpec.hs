@@ -34,10 +34,10 @@ import Swwstructor.Server.CompensationStripe
 import qualified Swwstructor.Server.Invitation as Inv
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
 import Swwstructor.Server.InvitationStripe (InvitationPrice (..), validateInvitationPrice)
-import Swwstructor.Server.Notify (BookingCtx (..))
+import Swwstructor.Server.Notify (BookingCtx (..), siteSlots)
 import Swwstructor.Server.PaymentCodes (newPaymentCodeStore)
 import Swwstructor.Server.SecretStore (SecretBundle (..), SecretValue (..), emptyBundle, genMasterKey, saveBundle)
-import Swwstructor.Server.Store (modifySite, newSiteStore, saveSiteFile)
+import Swwstructor.Server.Store (modifySite, newSiteStore, readSite, saveSiteFile)
 import Swwstructor.Server.Venues (Venue (..), listVenues, newVenueStore, upsertVenue, venueLocation)
 import Swwstructor.Theme (nytTheme)
 import System.Directory (createDirectory, doesFileExist, getTemporaryDirectory, removeFile, removePathForcibly)
@@ -675,6 +675,35 @@ exercise dir = do
     (match 0 "succeeded" 8000 == Right (FullyRefunded (FullFare (price GBP 80))) &&
      match 100 "succeeded" 8000 == Right (FullyRefunded (DiscountFare (price GBP 80))) &&
      match 0 "succeeded" 4000 == Right NotFullyRefunded && match 0 "pending" 8000 == Right NotFullyRefunded)
+  either (fail . T.unpack) pure =<< modifySite site (const siteData)
+  let newClass = first {slotDate = "2031-04-09", slotDescription = "Spring wagashi"}
+      create cookie csrf s = request methodPost "/admin/bookings/create"
+        [("Cookie", cookie), (hContentType,"application/x-www-form-urlencoded")]
+        (form [("csrf",csrf),("date",slotDate s),("start",slotStart s),("end",slotEnd s),
+               ("area",slotArea s),("capacity",T.pack (show (slotCap s))),("description",slotDescription s)])
+      saveClass = create adminCookie formCsrf
+  check "bookings exposes the create form" ("action=\"/admin/bookings/create\"" `T.isInfixOf` textOf bookingAdmin)
+  noAdmin <- create "" formCsrf newClass
+  noToken <- create adminCookie "" newClass
+  badDay <- saveClass newClass {slotDate = "2031-02-29"}
+  badTime <- saveClass newClass {slotEnd = slotStart newClass}
+  noPlaces <- saveClass newClass {slotCap = 0}
+  noArea <- saveClass newClass {slotArea = ""}
+  pastClass <- saveClass past {slotDate = "2020-02-20"}
+  check "only an authenticated admin can create a valid future class, and invalid drafts keep their name"
+    (map status [noAdmin,noToken,badDay,badTime,noPlaces,noArea,pastClass] == [302,403,400,400,400,400,409] &&
+     slotDescription newClass `T.isInfixOf` textOf badDay)
+  (attempt1,attempt2) <- concurrently (saveClass newClass) (saveClass newClass)
+  check "concurrent creations publish one date" (map status [attempt1,attempt2] `elem` [[303,409],[409,303]])
+  savedSite <- either fail readSite =<< newSiteStore (dir </> "site.json") dir
+  publicClasses <- get "/classes"
+  check "the new class survives restart and appears on the public booking page"
+    (filter ((== slotIdOf newClass) . slotIdOf) (siteSlots savedSite) == [newClass] &&
+     all (`T.isInfixOf` textOf publicClasses) [slotIdOf newClass,slotDescription newClass])
+  student <- newCookie
+  checkout <- book student newClass single
+  check "students can buy a place in the newly created class"
+    (status checkout == 303 && maybe False (BS.isPrefixOf "https://checkout.stripe.com/") (lookup hLocation (simpleHeaders checkout)))
   parserChecks
   priceCatalogChecks
   invitationPriceChecks

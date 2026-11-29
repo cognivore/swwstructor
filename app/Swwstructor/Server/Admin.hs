@@ -19,6 +19,7 @@ module Swwstructor.Server.Admin
   , themeEditorPage
   , stripePage
   , bookingsPage
+  , ClassDraft(..), emptyClassDraft, parseClassDraft
   , venuesPage
   , templatePage
   , mediaLibraryPage
@@ -33,6 +34,10 @@ import Data.List (nub)
 import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Time.Calendar (Day)
+import Data.Time.LocalTime (TimeOfDay)
+import Data.Time.Format (defaultTimeLocale, formatTime, parseTimeM)
+import Text.Read (readMaybe)
 import Swwstructor.Block (AreaFilter (..), BuyTarget (BuyTarget), NavLink (NavLink), compassName, fmtSlotDay, navHref, navLabel)
 import Swwstructor.Content
   ( Availability (..)
@@ -839,12 +844,34 @@ stripePage baseUrl site catalog bundle fl =
 -- Bookings tab
 -- ---------------------------------------------------------------------------
 
--- | Tickets sold, reservations made, and the Google connection that puts
--- each reservation on the staff calendar. A ticket shows only its code, what
--- was bought, and the name the student chose — the site holds nothing else
--- about them (who paid lives in Stripe).
-bookingsPage :: [Ticket] -> S.Set Text -> Discount -> [SlotSpec] -> SecretBundle -> ReservationEmails -> Text -> Maybe Text -> Html
-bookingsPage tickets occupied discount slots bundle emails csrf fl =
+data ClassDraft = ClassDraft
+  { draftDate :: !Text, draftStart :: !Text, draftEnd :: !Text, draftArea :: !Text
+  , draftCapacity :: !Text, draftDescription :: !Text
+  }
+
+emptyClassDraft :: ClassDraft
+emptyClassDraft = ClassDraft "" "" "" "" "" ""
+
+parseClassDraft :: ClassDraft -> Either Text SlotSpec
+parseClassDraft d = do
+  let date = draftDate d
+      start = draftStart d
+      end = draftEnd d
+      area = T.strip (draftArea d)
+      clock txt = case parseTimeM True defaultTimeLocale "%R" (T.unpack txt) :: Maybe TimeOfDay of
+        Just t -> T.pack (formatTime defaultTimeLocale "%R" t) == txt
+        Nothing -> False
+  case readMaybe (T.unpack date) :: Maybe Day of
+    Just day | T.length date == 10 && T.pack (show day) == date -> Right ()
+    _ -> Left "Enter a valid class date."
+  if clock start && clock end && end > start then Right () else Left "Choose a start time and a later end time on the same day."
+  if T.null area then Left "Enter the venue area so students know where the class takes place." else Right ()
+  case readMaybe (T.unpack (draftCapacity d)) :: Maybe Integer of
+    Just n | n >= 1 && n <= 1000 -> Right (SlotSpec date start end area (fromInteger n) 0 (T.strip (draftDescription d)))
+    _ -> Left "Enter a whole number of places from 1 to 1000."
+
+bookingsPage :: [Ticket] -> S.Set Text -> Discount -> [SlotSpec] -> [Venue] -> ClassDraft -> SecretBundle -> ReservationEmails -> Text -> Maybe Text -> Html
+bookingsPage tickets occupied discount slots venues draft bundle emails csrf fl =
   adminDoc "Bookings" $
     htmlConcat
       [ topbar
@@ -852,9 +879,10 @@ bookingsPage tickets occupied discount slots bundle emails csrf fl =
           htmlConcat
             [ flash fl
             , el "h1" (esc "Bookings")
-            , emailCard
+            , createCard
             , slotsCard
             , ticketsCard
+            , emailCard
             , elAttr "details" [("class","card")] (el "summary" (esc "Cancellation discount") <>
                 elAttr "form" [("method","post"),("action","/admin/bookings/discount")] (
                   csrfField <> el "p" (esc "Discounted buyers keep the price they paid. This setting applies when you prepare a new flexiticket for a full-price buyer.")
@@ -865,6 +893,22 @@ bookingsPage tickets occupied discount slots bundle emails csrf fl =
       ]
   where
     csrfField = hidden "csrf" csrf
+    createCard = elAttr "section" [("class","card"),("id","create-class")] $
+      el "h2" (esc "Create a class") <>
+      elAttr "form" [("method","post"),("action","/admin/bookings/create")] (
+        csrfField <> elAttr "div" [("class","row")] (
+          required "date" "date" "Date" (draftDate draft) [] <>
+          required "time" "start" "Start time" (draftStart draft) [] <>
+          required "time" "end" "End time" (draftEnd draft) []) <>
+        elAttr "div" [("class","row")] (
+          required "text" "area" "Venue area" (draftArea draft) [("list","class-areas")] <>
+          elAttr "datalist" [("id","class-areas")] (htmlConcat
+            [elAttr "option" [("value",a)] mempty | a <- nub ([vnArea v | v <- venues, vnActive v] <> map slotArea slots), not (T.null a)]) <>
+          required "number" "capacity" "Places" (draftCapacity draft) [("min","1"),("max","1000")]) <>
+        ipt "text" "description" "Class name or description (optional)" (draftDescription draft) <>
+        elAttr "button" [("type","submit"),("class","primary")] (esc "Create class"))
+    required typ field label value attrs = el "label" (esc label <> voidElAttr "input"
+      ([("type",typ),("name",field),("value",value),("required","required")] <> attrs))
     emailCard = elAttr "section" [("class", "card"), ("id", "reservation-emails")] $ htmlConcat
       [ el "h2" (esc "Reservation notifications")
       , elAttr "p" [("class", if emailsEnabled emails then "flash" else "card"), ("role", "status")] (esc (if emailsEnabled emails then "ON — new reservations will email the saved recipients." else "OFF — no reservation emails will be sent. Tick the box below and save to enable them."))
@@ -907,7 +951,7 @@ bookingsPage tickets occupied discount slots bundle emails csrf fl =
       elAttr "div" [("class", "card"), ("id", "slots")] $
         el "h2" (esc "Slots on offer")
           <> if null slots
-            then elAttr "p" [("class", "muted")] (esc "No slots defined yet \x2014 add a \x201CSchedule a class\x201D section to a page and define slots there.")
+            then elAttr "p" [("class", "muted")] (esc "No class dates yet. Create your first class above.")
             else
               elAttr "table" [("class", "plist")] $
                 elAttr "tr" [] (el "th" (esc "When") <> el "th" (esc "Area") <> el "th" (esc "Booked") <> el "th" (esc "Manage date"))
