@@ -58,7 +58,10 @@ fetchInvitationPrice manager loadKey tier configured = case configured of
           Right value -> value
 
 validPriceId :: Text -> Bool
-validPriceId ident = "price_" `T.isPrefixOf` ident && T.length ident <= 255 &&
+validPriceId = validStripeId "price_"
+
+validStripeId :: Text -> Text -> Bool
+validStripeId prefix ident = prefix `T.isPrefixOf` ident && T.length ident > T.length prefix && T.length ident <= 255 &&
   T.all (\c -> c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') ident
 
 -- This is deliberately stricter than the public catalogue. Metadata is not
@@ -71,19 +74,28 @@ validateInvitationPrice tier ident obj = case obj .:? "product" of
     , str obj "type" == Just "one_time"
     , str obj "billing_scheme" == Just "per_unit"
     , str obj "currency" == Just "gbp"
-    , obj .:? "unit_amount" == Just (JNum amount)
+    , Just reference <- billingReference productObj
     , productObj .:? "active" == Just (JBool True)
     , meta productObj "sww_visibility" == Just "private"
     , meta productObj "sww_purpose" == Just "invitation"
     , meta productObj "sww_seats" == Just "1"
-    , meta obj "sww_tier" == Just tierName
-    , meta obj "sww_fee_minor" == Just fee
+
     , Just name <- str productObj "name"
-    , not (T.null (T.strip name)) -> Right (InvitationPrice ident name)
+    , not (T.null (T.strip name)) -> Right (InvitationPrice reference name)
   _ -> Left "The invitation price no longer matches its agreed offer. No checkout was started."
   where
-    (amount, tierName, fee) = case tier of
-      Friend -> (6500, "friend", "0")
-      Partner -> (7500, "partner", "500")
+    -- Custom offers reuse the configured private product with an inline amount.
+    -- Fixed offers still charge the original, strictly checked Stripe price.
+    billingReference productObj = case tier of
+      Custom _ -> do
+        productId <- str productObj "id"
+        if validStripeId "prod_" productId then Just productId else Nothing
+      Friend -> fixed 6500 "friend" "0"
+      Partner -> fixed 7500 "partner" "500"
+    fixed amount name fee
+      | obj .:? "unit_amount" == Just (JNum amount)
+      , meta obj "sww_tier" == Just name
+      , meta obj "sww_fee_minor" == Just fee = Just ident
+      | otherwise = Nothing
     str value field = case value .:? field of Just (JStr txt) -> Just (T.pack txt); _ -> Nothing
     meta value field = value .:? "metadata" >>= (\md -> str md field)

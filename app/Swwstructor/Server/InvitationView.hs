@@ -148,8 +148,11 @@ invitationsPage csrf events rows message = adminDoc "Invitations" $ topbar <> el
         , fieldLabel "invitation-name" "Inviter’s name"
         , voidElAttr "input" [("type","text"),("id","invitation-name"),("name","name"),("maxlength","100"),("required","required"),("autocomplete","off")]
         , elAttr "p" [("class","hint")] (esc "Download a card to share with their friends, or a personal card addressed to them. Both use the same reusable invitation link.")
-        , fieldLabel "invitation-tier" "Ticket price"
-        , elAttr "select" [("id","invitation-tier"),("name","tier")] (option "friend" "Friends and friends of friends — £65" <> option "partner" "Partner — £75, including a £5 referral fee")
+        , fieldLabel "ticket-price" "Total ticket price (£)"
+        , voidElAttr "input" [("type","number"),("id","ticket-price"),("name","ticketPrice"),("min","0.30"),("max","80"),("step","0.01"),("required","required"),("placeholder","70.00")]
+        , fieldLabel "referral-fee" "Referral fee per ticket (£)"
+        , voidElAttr "input" [("type","number"),("id","referral-fee"),("name","referralFee"),("min","0"),("max","80"),("step","0.01"),("required","required"),("value","0")]
+        , elAttr "p" [("class","hint")] (esc "The referral fee comes out of the ticket price. For a £70 ticket with a £10 fee, the guest pays £70.")
         , fieldLabel "invitation-scope" "What can guests buy?"
         , elAttr "select" [("id","invitation-scope"),("name","scope")] (option "general" "A transferable ticket — choose the date later" <> option "event" "A specific class — alternatives only when full")
         , fieldLabel "invitation-slot" "Class (for a specific-class invitation)"

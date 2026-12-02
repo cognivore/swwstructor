@@ -49,9 +49,10 @@ main = do
       mapM_ (\style -> mapM_ (\(ticketPrice, label) -> do
         let priced = invitationSvg style brand "Tess" ticketPrice details matrix
         check "Each invitation shows its supplied per-person price" (("Ticket price: " <> label <> " per person") `T.isInfixOf` priced)
+        check "Certificate shows nominal price in fine print" ("(Nominal price: 80 GBP)" `T.isInfixOf` priced)
         check "Booking CTA does not imply an account" ("Scan to book your place" `T.isInfixOf` priced)
         check "Price does not alter the QR payload" (qrFragment priced == qrFragment shared))
-        [(price GBP 65, "£65"), (price GBP 75, "£75")]) [SharedInvitation, PersonalInvitation]
+        [(price GBP 65, "£65"), (price GBP 70, "£70"), (price GBP 75, "£75")]) [SharedInvitation, PersonalInvitation]
   args <- getArgs
   case args of
     ["--render", dir] -> renderFixtures False dir

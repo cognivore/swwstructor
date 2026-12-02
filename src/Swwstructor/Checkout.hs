@@ -51,12 +51,13 @@ data LineItem = LineItem
   { liName :: !Text
   , liUnitPrice :: !Price
   , liQty :: !Quantity
+  , liProductId :: !(Maybe Text)
   }
   deriving (Eq, Show)
 
 -- | A line item of quantity one.
 lineItem :: Text -> Price -> LineItem
-lineItem name p = LineItem name p (Quantity 1)
+lineItem name p = LineItem name p (Quantity 1) Nothing
 
 -- | What a checkout line can be: an ad-hoc priced line (inline @price_data@,
 -- for content-defined products) or an existing Stripe price id (the
@@ -120,7 +121,9 @@ stripeFormParams req =
           Price (Cents amount) cur = liUnitPrice li
           Quantity q = liQty li
        in [ (ix "[price_data][currency]", currencyCode cur)
-          , (ix "[price_data][product_data][name]", liName li)
+          , case liProductId li of
+              Nothing -> (ix "[price_data][product_data][name]", liName li)
+              Just productId -> (ix "[price_data][product]", productId)
           , (ix "[price_data][unit_amount]", T.pack (show amount))
           , (ix "[quantity]", T.pack (show q))
           ]

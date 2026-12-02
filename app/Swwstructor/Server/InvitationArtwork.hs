@@ -191,6 +191,7 @@ invitationSvg style theme name ticketPrice event (QrMatrix matrix) =
   <> T.concat [textAt (headlineTop + fromIntegral i * headlineLineHeight) headlineSize display "600" foreground line | (i,line) <- zip [0 :: Int ..] headlineLines]
   <> qrSvg 520
   <> T.concat [textAt (925 + fromIntegral i * detailLineHeight) detailSize body "400" foreground line | (i,line) <- zip [0 :: Int ..] detailLines]
+  <> textAt (925 + 2 * detailLineHeight) (min 20 (detailSize * 0.75)) body "400" foreground "(Nominal price: 80 GBP)"
   <> textAt 1294 20 body "400" accent "Okashi School, Japanese pastry & wagashi in London"
   <> textAt 1332 20 body "400" accent "okashi-school.com"
   <> "</svg>"

@@ -7,6 +7,7 @@ module Swwstructor.Server.Invitation
   ( InvitationId, InvitationToken, parseInvitationId, parseInvitationToken
   , invitationIdText, invitationTokenText
   , InvitationTier (..), InvitationScope (..), tierPrice, tierReferralFee
+  , parseCustomTier, tierName
   , InvitationDraft, mkInvitationDraft
   , Invitation, invitationId, invitationToken, invitationReferrer
   , invitationTier, invitationScope, invitationEnabled, invitationCreatedAt
@@ -48,7 +49,34 @@ validHex :: Text -> Int -> Text -> Bool
 validHex prefix digits value = prefix `T.isPrefixOf` value && T.length value == T.length prefix + digits &&
   T.all (`elem` ("0123456789abcdef" :: String)) (T.drop (T.length prefix) value)
 
-data InvitationTier = Friend | Partner deriving (Eq, Ord, Show)
+data CustomTerms = CustomTerms !Cents !Cents deriving (Eq, Ord, Show)
+data InvitationTier = Friend | Partner | Custom !CustomTerms deriving (Eq, Ord, Show)
+
+tierName :: InvitationTier -> Text
+tierName Friend = "friend"
+tierName Partner = "partner"
+tierName (Custom _) = "custom"
+
+customTier :: Cents -> Cents -> Either Text InvitationTier
+customTier total@(Cents amount) commission@(Cents fee)
+  | amount < 30 || amount > 8000 = Left "Enter a ticket price between £0.30 and the £80 nominal price."
+  | fee < 0 || fee > amount = Left "Enter a referral fee between £0 and the total ticket price."
+  | otherwise = Right (Custom (CustomTerms total commission))
+
+parseCustomTier :: Text -> Text -> Either Text InvitationTier
+parseCustomTier total commission = do
+  amount <- pounds "ticket price" total
+  fee <- pounds "referral fee" commission
+  customTier amount fee
+  where
+    pounds label raw = case T.splitOn "." (T.strip raw) of
+      [whole] | validWhole whole -> Right (Cents (digits whole * 100))
+      [whole, part] | validWhole whole, numeric part, T.length part <= 2 ->
+        Right (Cents (digits whole * 100 + digits (T.justifyLeft 2 '0' part)))
+      _ -> Left ("Enter the " <> label <> " in pounds with up to two decimal places.")
+    validWhole value = T.length value <= 6 && numeric value
+    numeric value = not (T.null value) && T.all (\c -> c >= '0' && c <= '9') value
+    digits = T.foldl' (\n c -> n * 10 + fromEnum c - fromEnum '0') 0
 data InvitationScope = GeneralTicket | EventTicket !SlotSpec deriving (Eq, Show)
 
 -- Version-one terms are fixed. A future pricing policy needs a new explicit
@@ -56,9 +84,11 @@ data InvitationScope = GeneralTicket | EventTicket !SlotSpec deriving (Eq, Show)
 tierPrice :: InvitationTier -> Price
 tierPrice Friend = price GBP 65
 tierPrice Partner = price GBP 75
+tierPrice (Custom (CustomTerms total _)) = Price total GBP
 tierReferralFee :: InvitationTier -> Price
 tierReferralFee Friend = price GBP 0
 tierReferralFee Partner = price GBP 5
+tierReferralFee (Custom (CustomTerms _ fee)) = Price fee GBP
 
 data InvitationDraft = InvitationDraft !Text !InvitationTier !InvitationScope deriving (Eq, Show)
 data Invitation = Invitation
@@ -194,9 +224,10 @@ termsFields :: InvitationAttribution -> [(String, JSON)]
 termsFields attribution =
   let Price (Cents amount) _ = iaPrice attribution
       Price (Cents fee) _ = iaReferralFee attribution
-   in [("termsVersion", JNum 1), ("id", string (invitationIdText (iaInvitationId attribution)))
+      version = case iaTier attribution of Custom _ -> 2; _ -> 1
+   in [("termsVersion", JNum version), ("id", string (invitationIdText (iaInvitationId attribution)))
       , ("referrer", string (iaReferrer attribution))
-      , ("tier", string (case iaTier attribution of Friend -> "friend"; Partner -> "partner"))
+      , ("tier", string (tierName (iaTier attribution)))
       , ("scope", case iaScope attribution of
           GeneralTicket -> JObj [("kind", string "general")]
           EventTicket slot -> JObj [("kind", string "event"), ("slot", JObj
@@ -207,12 +238,22 @@ termsFields attribution =
 
 attributionFromJSON :: JSON -> Either String InvitationAttribution
 attributionFromJSON value = do
-  if value .:? "termsVersion" /= Just (JNum 1) then Left "invitation terms version is unsupported" else pure ()
+  version <- value .: "termsVersion"
   identText <- txt value "id"
   ident <- maybe (Left "invitation has an invalid public identity") Right (parseInvitationId identText)
   referrer <- txt value "referrer"
   tierText <- txt value "tier"
-  tier <- case tierText of "friend" -> Right Friend; "partner" -> Right Partner; _ -> Left "invitation has an unsupported tier"
+  let minor key = case value .:? key of
+        Just (JNum n) | n >= 0 && n <= 8000 && fromIntegral (round n :: Int) == n -> Right (Cents (round n))
+        _ -> Left ("invitation " <> key <> " must be a whole number of pence between 0 and 8000")
+  tier <- case (version, tierText) of
+    (JNum 1, "friend") -> Right Friend
+    (JNum 1, "partner") -> Right Partner
+    (JNum 2, "custom") -> do
+      total <- minor "amount"
+      fee <- minor "referralFee"
+      either (Left . T.unpack) Right (customTier total fee)
+    _ -> Left "invitation has an unsupported terms version or tier"
   scopeValue <- value .: "scope"
   kind <- txt scopeValue "kind"
   scope <- case kind of

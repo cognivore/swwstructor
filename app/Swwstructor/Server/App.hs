@@ -115,7 +115,7 @@ import Swwstructor.Edit
   )
 import Swwstructor.Html (Html, elAttr, esc, htmlConcat, renderHtml)
 import Swwstructor.Media (contentTypeFor, isSafeMediaName)
-import Swwstructor.Money (Quantity (Quantity), Price (..), Cents (..), Currency (GBP), currencyCode)
+import Swwstructor.Money (Quantity (Quantity), Price (..), Cents (..), Currency (GBP), currencyCode, formatPrice)
 import Swwstructor.Plugins.Stripe (siteBuyRegistry)
 import Swwstructor.Plugins.StripeCatalog (CatalogItem (ciAvailability, ciName, ciPriceId, ciSeats, ciPrice), catalogSection, isPriceId)
 import Swwstructor.Server.Catalog (CatalogCache, getCatalog)
@@ -1517,6 +1517,7 @@ invitationSlotInfo venues slot = InvitationEvent
 invitationTierLabel :: Inv.InvitationTier -> Text
 invitationTierLabel Inv.Friend = "Friends and their friends — £65"
 invitationTierLabel Inv.Partner = "Partner / venue — £75, including a £5 referral fee"
+invitationTierLabel tier@(Inv.Custom _) = formatPrice (Inv.tierPrice tier) <> " including a " <> formatPrice (Inv.tierReferralFee tier) <> " referral fee"
 
 findPublicInvitation :: AppEnv -> ActionM (Maybe Inv.Invitation)
 findPublicInvitation env = do
@@ -1636,18 +1637,24 @@ handleInvitations env message = do
 handleInvitationCreate :: AppEnv -> ActionM ()
 handleInvitationCreate env = do
   name <- fromMaybe "" <$> formParamMaybe "name"
-  tierText <- fromMaybe ("" :: Text) <$> formParamMaybe "tier"
+  legacyTier <- formParamMaybe "tier"
+  ticketPrice <- formParamMaybe "ticketPrice"
+  referralFee <- formParamMaybe "referralFee"
   scopeText <- fromMaybe ("" :: Text) <$> formParamMaybe "scope"
   sid <- fromMaybe "" <$> formParamMaybe "slot"
   site <- currentSite env
   now <- liftIO getCurrentTime
-  let tier = case tierText of "friend" -> Just Inv.Friend; "partner" -> Just Inv.Partner; _ -> Nothing
+  let tier = case (ticketPrice, referralFee, legacyTier :: Maybe Text) of
+        (Just total, Just fee, Nothing) -> Inv.parseCustomTier total fee
+        (Nothing, Nothing, Just "friend") -> Right Inv.Friend
+        (Nothing, Nothing, Just "partner") -> Right Inv.Partner
+        _ -> Left "Enter both the total ticket price and the referral fee."
       scope = case scopeText of
         "general" -> Just Inv.GeneralTicket
         "event" -> Inv.EventTicket <$> slotById (filter (slotIsUpcoming (aeBookingCtx env) now) (siteSlots site)) sid
         _ -> Nothing
   case (tier, scope) of
-    (Just chosenTier, Just chosenScope) -> case Inv.mkInvitationDraft name chosenTier chosenScope of
+    (Right chosenTier, Just chosenScope) -> case Inv.mkInvitationDraft name chosenTier chosenScope of
       Left failure -> status status400 >> handleInvitations env (Just (Inv.invitationErrorMessage failure))
       Right draft -> do
         price <- liftIO (aeInvitationPrice env chosenTier)
@@ -1659,7 +1666,8 @@ handleInvitationCreate env = do
               Right (Right invitation) -> status status303 >> setHeader "Location" (TL.fromStrict (invitationPath invitation))
               Right (Left failure) -> status status400 >> handleInvitations env (Just (Inv.invitationErrorMessage failure))
               Left _ -> status status503 >> handleInvitations env (Just "The invitation couldn't be saved. Please try again shortly.")
-    _ -> status status400 >> handleInvitations env (Just "Choose a friend or partner offer and a valid upcoming date, or a general ticket.")
+    (Left reason, _) -> status status400 >> handleInvitations env (Just reason)
+    (_, Nothing) -> status status400 >> handleInvitations env (Just "Choose a valid upcoming date or a general ticket.")
 
 findAdminInvitation :: AppEnv -> ActionM Inv.Invitation
 findAdminInvitation env = do

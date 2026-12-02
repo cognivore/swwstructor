@@ -695,7 +695,7 @@ validReference prefix value = prefix `T.isPrefixOf` value && T.length value > T.
 checkedHoldFields :: CheckoutRequestVersion -> Text -> CheckoutTarget -> Text -> Text -> Text -> Price -> Maybe InvitationAttribution -> Either String ()
 checkedHoldFields version code target priceId product' seats price'@(Price (Cents amount) _) attribution
   | not (isTicketCode code) = Left "the ticket reference is invalid"
-  | not (validReference "price_" priceId) = Left "the Stripe price reference is invalid"
+  | not (validReference referencePrefix priceId) = Left "the Stripe billing reference does not match the ticket pricing terms"
   | T.null (T.strip product') || T.length product' > 1000 = Left "the ticket name is empty or too long"
   | amount <= 0 = Left "a positive ticket price is required"
   | Just source <- attribution, seats /= "1" || price' /= iaPrice source || not (scopeMatches version target (iaScope source)) = Left "the invitation and checkout terms differ"
@@ -708,6 +708,10 @@ checkedHoldFields version code target priceId product' seats price'@(Price (Cent
   | otherwise = case reads (T.unpack seats) :: [(Int, String)] of
       [(n, "")] | n >= 1 && n <= 1000 && T.pack (show n) == seats -> Right ()
       _ -> Left "the ticket must reserve a positive whole number of places or the whole class"
+  where
+    referencePrefix = case iaTier <$> attribution of
+      Just (Custom _) -> "prod_"
+      _ -> "price_"
 
 scopeMatches :: CheckoutRequestVersion -> CheckoutTarget -> InvitationScope -> Bool
 scopeMatches _ TransferableTicket GeneralTicket = True

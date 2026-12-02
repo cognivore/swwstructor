@@ -15,11 +15,11 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import Swwstructor.Checkout (CheckoutRequest (..), CheckoutItem (..), CheckoutError (..), Url (..), lineItem)
+import Swwstructor.Checkout (CheckoutRequest (..), CheckoutItem (..), CheckoutError (..), Url (..), LineItem (liProductId), lineItem)
 import Swwstructor.Content (SlotSpec (..))
 import Swwstructor.Money (Quantity (Quantity), Price (..), Cents (..))
 import Swwstructor.Server.Invitation
-  ( InvitationTier (..), iaInvitationId, iaTier, iaReferralFee, invitationIdText )
+  ( InvitationTier (..), tierName, iaInvitationId, iaTier, iaReferralFee, invitationIdText )
 import Swwstructor.Server.Booking
   ( BookingStore, CheckoutHold, HoldState (..), CheckoutRequestVersion (..), Ticket, HoldError
   , chCode, checkoutSlot, chInvitation, chPriceId, chProduct, chSeats, chPrice, chExpiresAt, chState, chRequestVersion
@@ -85,16 +85,19 @@ invitationRequestFor ctx hold =
         Just invite ->
           let Price (Cents fee) _ = iaReferralFee invite
           in [("sww_invitation_id", invitationIdText (iaInvitationId invite))
-             ,("sww_tier", case iaTier invite of Friend -> "friend"; Partner -> "partner")
+             ,("sww_tier", tierName (iaTier invite))
              ,("sww_fee_minor", T.pack (show fee))]
       scope = maybe [("sww_scope", "general")]
         (\slot -> [("sww_scope", "event"), ("sww_class_date", slotDate slot), ("sww_class_start", slotStart slot)])
         (checkoutSlot hold)
+      (item, billingKey) = case iaTier <$> chInvitation hold of
+        Just (Custom _) -> (ItemAdHoc ((lineItem (chProduct hold) (chPrice hold)) {liProductId = Just (chPriceId hold)}), "sww_product_id")
+        _ -> (ItemPrice (chPriceId hold) (Quantity 1), "sww_price_id")
       request = CheckoutRequest
-        (ItemPrice (chPriceId hold) (Quantity 1) :| [])
+        (item :| [])
         (Url (dbBaseUrl ctx <> "/booking/" <> code))
         (Url (dbBaseUrl ctx <> "/checkout/" <> code))
-        ([("sww_code", code), ("sww_flow", "invitation"), ("sww_product", chProduct hold), ("sww_seats", "1"), ("sww_price_id", chPriceId hold)] <> attribution <> scope)
+        ([("sww_code", code), ("sww_flow", "invitation"), ("sww_product", chProduct hold), ("sww_seats", "1"), (billingKey, chPriceId hold)] <> attribution <> scope)
         (Just (dbName ctx <> ". " <> target <> " Your ticket: " <> dbBaseUrl ctx <> "/booking/" <> code))
   in DirectRequest request code (chExpiresAt hold) target
 

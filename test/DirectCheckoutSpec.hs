@@ -24,7 +24,7 @@ import StickyWM (JSON (..), decode, encode, (.:?))
 import Swwstructor.Checkout (CheckoutError (..), Url (..))
 import Swwstructor.Content (AreaFilter (..), Availability (..), PageSpec (..), SectionSpec (..), SiteSpec (..), SlotSpec (..), slotIdOf)
 import Swwstructor.Block (Compass (..))
-import Swwstructor.Money (Currency (GBP), price)
+import Swwstructor.Money (Currency (GBP), cents, price)
 import Swwstructor.Plugins.StripeCatalog (CatalogItem (..), parsePriceCatalogJSON)
 import Swwstructor.Server.App (AppEnv (..), Stage (Test), swwApp)
 import Swwstructor.Server.Booking
@@ -126,7 +126,7 @@ exercise dir = do
         , aeCatalog = catalog, aeSpentPow = spent, aeBookings = bookings, aePaymentCodes = payments
         , aeBookingCtx = ctx, aeVenues = venues, aeAnalytics = Nothing
         , aeDirectStripe = stripe, aeDatedCatalog = readIORef items
-        , aeInvitationPrice = \tier -> pure (Right (InvitationPrice (case tier of Inv.Friend -> "price_friend"; Inv.Partner -> "price_partner") "Mochi class invitation"))
+        , aeInvitationPrice = \tier -> pure (Right (InvitationPrice (case tier of Inv.Friend -> "price_friend"; Inv.Partner -> "price_partner"; Inv.Custom _ -> "prod_private") "Mochi class invitation"))
         , aeInvitationArtwork = artwork
         , aeCompensation = CompensationStripe
             (\t ordinary -> do
@@ -466,6 +466,34 @@ exercise dir = do
   check "deleted invitation detail, public link and both PDF routes are gone"
     (status absentDetail == 404 && status absentPublic == 404 && all ((== 404) . status) absentExports)
 
+  let customPost total fee = adminPost "/admin/invitations"
+        [("csrf", adminCsrf), ("name", "Dentist"), ("ticketPrice", total), ("referralFee", fee), ("scope", "general")]
+  check "operator can enter both amounts on the invitation form"
+    (all (`T.isInfixOf` textOf adminPage) ["name=\"ticketPrice\"", "name=\"referralFee\""])
+  invalidOffers <- traverse (uncurry customPost) [("0","0"),("70","70.01"),("70","-1"),("70.001","10"),("70","")]
+  check "invalid amounts cannot create an offer" (all ((== 400) . status) invalidOffers)
+  savedCustom <- customPost "70.00" "10"
+  [custom] <- filter ((== "Dentist") . Inv.invitationReferrer) <$> listInvitations bookings
+  (customPath, customPage, customCookie) <- openInvite custom
+  check "guest sees the operator's total" (status savedCustom == 303 && "Buy a transferable ticket for £70" `T.isInfixOf` textOf customPage)
+  customCheckout <- buyInvite customPath customPage customCookie [("ticketPrice","1"),("referralFee","69")]
+  let customCode = codeOf customCookie
+  customRequests <- filter ((== Just customCode) . lookup "metadata[sww_code]") <$> readIORef creates
+  check "Stripe receives the saved £70 on the private product with a £10 referral"
+    (status customCheckout == 303 && case customRequests of
+      [params] -> all (\(key, val) -> lookup key params == Just val)
+        [("line_items[0][price_data][unit_amount]","7000"),("line_items[0][price_data][currency]","gbp"),
+         ("line_items[0][price_data][product]","prod_private"),("metadata[sww_fee_minor]","1000"),("line_items[0][quantity]","1")]
+      _ -> False)
+  let customSales store = filter ((== Inv.invitationId custom) . Inv.iaInvitationId . ipAttribution) <$> listInvitationPurchases store
+  check "unpaid custom offer earns no fee" . null =<< customSales bookings
+  _ <- signed (invitePayment customCode "pi_dentist" 7000)
+  _ <- signed (invitePayment customCode "pi_dentist" 7000)
+  reloadedCustom <- newBookingStore (dir </> "bookings.json")
+  [sale] <- customSales reloadedCustom
+  check "one £10 referral survives payment replay and restart"
+    (ipPaidPrice sale == price GBP 70 && Inv.iaReferralFee (ipAttribution sale) == price GBP 10)
+
   partnerInvite <- createInvite "Partner" "partner" "general" ""
   (partnerPath, partnerPage, partnerCookie) <- openInvite partnerInvite
   check "general invitation explains choosing a date later and displays £75" ("75" `T.isInfixOf` textOf partnerPage && "date" `T.isInfixOf` textOf partnerPage)
@@ -784,8 +812,12 @@ invitationPriceChecks = do
         [("id", JStr "price_invite"), ("active", JBool True), ("type", JStr "one_time"), ("billing_scheme", JStr "per_unit")
         , ("currency", JStr "gbp"), ("unit_amount", JNum amount)
         , ("metadata", JObj [("sww_tier", JStr tier), ("sww_fee_minor", JStr fee)])
-        , ("product", JObj [("active", JBool True), ("name", JStr "Invitation"), ("metadata", JObj [("sww_visibility", JStr visibility), ("sww_purpose", JStr "invitation"), ("sww_seats", JStr "1")])])]
+        , ("product", JObj [("id", JStr "prod_private"), ("active", JBool True), ("name", JStr "Invitation"), ("metadata", JObj [("sww_visibility", JStr visibility), ("sww_purpose", JStr "invitation"), ("sww_seats", JStr "1")])])]
       valid value = case validateInvitationPrice Inv.Partner "price_invite" value of Right _ -> True; Left _ -> False
+  custom <- either (fail . T.unpack) pure (Inv.parseCustomTier "69.99" "0.01")
+  check "custom pricing uses the private product and preserves pennies"
+    (validateInvitationPrice custom "price_invite" (obj 7500 "partner" "500" "private") == Right (InvitationPrice "prod_private" "Invitation")
+      && Inv.tierPrice custom == cents GBP 6999 && Inv.tierReferralFee custom == cents GBP 1)
   check "server validates a dedicated £75 partner price with £5 fee" (valid (obj 7500 "partner" "500" "private"))
   check "wrong amount, tier, fee or public product cannot authorise invitation purchase"
     (all (not . valid) [obj 6500 "partner" "500" "private", obj 7500 "friend" "500" "private", obj 7500 "partner" "0" "private", obj 7500 "partner" "500" "public"])

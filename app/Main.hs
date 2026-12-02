@@ -221,7 +221,7 @@ main = do
           , aeAnalytics = analytics
           , aeDirectStripe = directStripe
           , aeDatedCatalog = freshCatalog
-          , aeInvitationPrice = \tier -> fetchInvitationPrice mgr loadStripe tier (case tier of Friend -> friendPrice; Partner -> partnerPrice)
+          , aeInvitationPrice = \tier -> fetchInvitationPrice mgr loadStripe tier (case tier of Friend -> friendPrice; Partner -> partnerPrice; Custom _ -> partnerPrice)
           , aeInvitationArtwork = artwork
           , aeCompensation = liveCompensationStripe mgr loadStripe (T.pack baseUrl)
           }
