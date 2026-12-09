@@ -69,7 +69,8 @@ import Swwstructor.Server.DirectBooking (DirectBooking (..), startCheckoutReconc
 import Swwstructor.Server.DirectStripe (liveDirectStripe)
 import Swwstructor.Server.CompensationStripe (liveCompensationStripe)
 import Swwstructor.Server.Invitation (InvitationTier (..))
-import Swwstructor.Server.InvitationStripe (fetchInvitationPrice)
+import Swwstructor.Server.InvitationStripe (fetchInvitationPrice, fetchTestGiftPrice)
+import Swwstructor.Server.GiftTestLink (TestLinks, openTestLinks)
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
 import Swwstructor.Server.GiftVoucher (VoucherTemplate, parseVoucherTemplate)
 import Swwstructor.Server.SecretStore
@@ -186,6 +187,8 @@ main = do
   partnerPrice <- fmap T.pack . nonEmptyEnv <$> lookupEnv "SWW_INVITATION_PARTNER_PRICE_ID"
   artwork <- newArtworkRenderer (dataDir </> "invitation-artwork")
   giftVoucher <- readGiftVoucher
+  giftTestPrice <- fmap T.pack . nonEmptyEnv <$> lookupEnv "SWW_GIFT_TEST_PRICE_ID"
+  giftTestLinks <- maybe (pure Nothing) (const (readGiftTestLinks (dataDir </> "gift-test-link"))) giftTestPrice
   let bookingCtx =
         BookingCtx
           { bcManager = mgr
@@ -233,6 +236,8 @@ main = do
           , aeInvitationPrice = \tier -> fetchInvitationPrice mgr loadStripe tier (case tier of Friend -> friendPrice; Partner -> partnerPrice; Custom _ -> partnerPrice)
           , aeInvitationArtwork = artwork
           , aeGiftVoucher = giftVoucher
+          , aeGiftTestLinks = giftTestLinks
+          , aeGiftTestPrice = maybe (pure (Left "No gift test price is configured.")) (fetchTestGiftPrice mgr loadStripe) giftTestPrice
           , aeCompensation = liveCompensationStripe mgr loadStripe (T.pack baseUrl)
           }
 
@@ -306,6 +311,18 @@ readGiftVoucher = do
           Right template -> do
             putStrLn ("[swwstructor] gift vouchers print from " <> file)
             pure (Just template)
+
+-- | The owner's rotating gift-test link (@SWW_GIFT_TEST_PRICE_ID@ set). It is
+-- a convenience: when its file cannot be read or written the site still
+-- starts, without the test link, and says why.
+readGiftTestLinks :: FilePath -> IO (Maybe TestLinks)
+readGiftTestLinks path = do
+  opened <- try (openTestLinks path)
+  case opened of
+    Left (err :: IOException) -> do
+      putStrLn ("[swwstructor] gift test link disabled: " <> path <> " could not be prepared: " <> show err)
+      pure Nothing
+    Right links -> pure (Just links)
 
 withInsights :: Insights -> Maybe Analytics -> Maybe Analytics
 withInsights NoInsights a = a

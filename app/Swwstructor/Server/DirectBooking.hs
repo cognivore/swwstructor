@@ -50,9 +50,11 @@ requestFor ctx hold = case checkoutPurpose hold of
   BookClass slot -> legacyRequestFor ctx hold slot
   ViaInvitation _ -> invitationRequestFor ctx hold
   BuyGift -> giftRequestFor ctx hold
+  TestGift -> giftRequestFor ctx hold
 
 -- | A gift is the catalogue product itself, so Stripe shows its own name and
--- photo. Payment returns the buyer to the voucher page; Stripe's receipt
+-- photo; the owner's test is the private £1 test product, through the very
+-- same request. Payment returns the buyer to the voucher page; Stripe's receipt
 -- carries the same link, so the voucher can be filled in later.
 giftRequestFor :: DirectBooking -> CheckoutHold -> DirectRequest
 giftRequestFor ctx hold =

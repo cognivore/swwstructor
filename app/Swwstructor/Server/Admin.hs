@@ -758,8 +758,8 @@ themeEditorPage th fl =
 -- | The shop tab: Stripe is the single source of truth — the live catalogue
 -- (what the site downloads and shows), any content-defined products, and the
 -- keys form.
-stripePage :: Text -> SiteSpec -> [CatalogItem] -> SecretBundle -> Maybe Text -> Html
-stripePage baseUrl site catalog bundle fl =
+stripePage :: Text -> SiteSpec -> [CatalogItem] -> SecretBundle -> Maybe Text -> Maybe Text -> Html
+stripePage baseUrl site catalog bundle testLink fl =
   adminDoc "Shop & Stripe" $
     htmlConcat
       [ topbar
@@ -769,6 +769,7 @@ stripePage baseUrl site catalog bundle fl =
             , el "h1" (esc "Shop & Stripe")
             , howCard
             , catalogCard
+            , maybe mempty testLinkCard testLink
             , contentProductsCard
             , keysCard
             , webhookCard
@@ -794,6 +795,11 @@ stripePage baseUrl site catalog bundle fl =
                    elAttr "b" [] (esc "Buy buttons charge the catalogue price.")
                      <> esc "Each button opens Stripe's secure checkout for that exact catalogue item \x2014 the amount is Stripe's own price, so it can never be altered. Sales, receipts and payouts all live in your Stripe dashboard."
                ])
+    testLinkCard url =
+      elAttr "div" [("class", "card")] $
+        el "h2" (esc "Test the gift checkout (\x00A3\&1)")
+          <> elAttr "p" [] (elAttr "a" [("href", url), ("rel", "noreferrer"), ("style", "word-break:break-all")] (esc url))
+          <> elAttr "p" [("class", "muted")] (esc "A real \x00A3\&1 payment through the same checkout and voucher page as a gift. Its voucher is recorded but never valid for a class. Each link works once; this page then shows the next one.")
     catalogCard =
       elAttr "div" [("class", "card")] $
         el "h2" (esc "Your Stripe catalogue (live)")

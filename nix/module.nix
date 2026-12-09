@@ -191,6 +191,18 @@ let
             ticket page.
           '';
         };
+        giftTestPriceId = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = ''
+            Stripe price of the owner's test of the gift checkout: a private
+            product (metadata sww_visibility=private, sww_purpose=gift-test,
+            sww_seats=0) with one active £1 GBP price. The admin's Shop &
+            Stripe tab then shows a secret link that buys it through the real
+            gift checkout and voucher page; each link works once. The voucher
+            it gives is recorded and never valid for a class.
+          '';
+        };
         enableCaddy = lib.mkOption {
           type = lib.types.bool;
           default = true;
@@ -265,6 +277,9 @@ in
         }
         // lib.optionalAttrs (inst.giftVoucher != null) {
           SWW_GIFT_VOUCHER = "${inst.giftVoucher}";
+        }
+        // lib.optionalAttrs (inst.giftTestPriceId != null) {
+          SWW_GIFT_TEST_PRICE_ID = inst.giftTestPriceId;
         }
         // lib.optionalAttrs (inst.booking.staff != [ ]) {
           SWW_BOOKING_STAFF = lib.concatStringsSep "," inst.booking.staff;

@@ -117,7 +117,7 @@ import Swwstructor.Edit
   , setSiteMeta
   , setTheme
   )
-import Swwstructor.Html (Html, elAttr, esc, htmlConcat, renderHtml)
+import Swwstructor.Html (Html, elAttr, esc, htmlConcat, renderHtml, rawHtml)
 import Swwstructor.Media (contentTypeFor, isSafeMediaName)
 import Swwstructor.Money (Price (..), Cents (..), Currency (GBP), currencyCode, formatPrice)
 import Swwstructor.Plugins.Stripe (siteBuyRegistry)
@@ -143,7 +143,7 @@ import Swwstructor.Block (fmtSlotDay, markdownPlain, AreaFilter (..), ClassOffer
 import Swwstructor.Server.Booking
   ( BookingStore
   , listCheckoutHolds
-  , RedeemError (AlreadyRedeemed, CodeNotFound, SlotFull, SlotUnknown, WeekFull)
+  , RedeemError (AlreadyRedeemed, CodeNotFound, SlotFull, SlotUnknown, TestOnly, WeekFull)
   , Redemption (redSlotId, redName)
   , Ticket (tkCode, tkProduct, tkRedemption, tkPaymentRef, tkCancellation)
   , Cancellation(..), Replacement(..), recordFullRefund, saveCompensationLink, cancelSoldClass
@@ -160,7 +160,7 @@ import Swwstructor.Server.Booking
   , queueMissingReservationEmails
   , retryReservationEmail
   , CheckoutHold, HoldState (..), HoldError (HoldConflict, HoldSlotUnknown), CheckoutRequestVersion (..), CheckoutPurpose (..), checkoutPurpose, chRequestVersion, chCode, checkoutSlot, chInvitation, chPriceId, chProduct, chState, chCreatedAt, chExpiresAt, chSeats
-  , beginCheckoutHold, beginGiftCheckout, lookupCheckoutHold, bookingAvailability, holdErrorMessage
+  , beginCheckoutHold, beginGiftCheckout, beginTestGiftCheckout, lookupCheckoutHold, bookingAvailability, holdErrorMessage
   , setPreferredName
   , listPendingCheckoutHolds
   , occupiedSlotIds
@@ -169,7 +169,8 @@ import Swwstructor.Server.Booking
   )
 import qualified Swwstructor.Server.Invitation as Inv
 import Swwstructor.Server.CompensationStripe
-import Swwstructor.Server.InvitationStripe (InvitationPrice (..))
+import Swwstructor.Server.InvitationStripe (InvitationPrice (..), TestGiftPrice (..))
+import Swwstructor.Server.GiftTestLink (Spend (..), TestLinks, currentTestToken, spendTestToken)
 import Swwstructor.Server.InvitationArtwork
   ( ArtworkError (ArtworkBusy), ArtworkRenderer, ArtifactFormat (..), InvitationStyle (..), InvitationEventDetails (..), renderInvitationArtifact, renderPrintPdf )
 import Swwstructor.Server.GiftVoucher (VoucherTemplate, fillVoucher, voucherPage, voucherProblemText, voucherSize, voucherWords)
@@ -291,6 +292,11 @@ data AppEnv = AppEnv
   , aeGiftVoucher :: !(Maybe VoucherTemplate)
   -- ^ The printable gift voucher; 'Nothing' when the deployment has none, and
   -- a paid gift then lands on its plain ticket page.
+  , aeGiftTestLinks :: !(Maybe TestLinks)
+  -- ^ The owner's rotating secret link to a £1 test of the gift checkout;
+  -- 'Nothing' when no test price is configured.
+  , aeGiftTestPrice :: !(IO (Either Text TestGiftPrice))
+  -- ^ The configured private test price, read from Stripe at admission.
   , aeCompensation :: !CompensationStripe
   }
 
@@ -498,6 +504,8 @@ swwApp env = do
   post "/booking/:code/name" (handlePreferredName env)
   get "/booking/:code/calendar.ics" (handleBookingIcs env)
   get "/gift/:code" (handleGiftPage env)
+  get "/gift-test/:token" (handleGiftTest env)
+  post "/gift-test/:token" (handleGiftTestCheckout env)
   post "/gift/:code/voucher.pdf" (handleGiftVoucher env)
 
   post "/stripe/webhook" (handleWebhook env)
@@ -633,7 +641,7 @@ handleInsightsPage env = do
   range <- rangeFromParam . fmap TL.toStrict <$> queryParamMaybe "days"
   today <- utctDay <$> liftIO getCurrentTime
   site <- currentSiteResolved env
-  holds <- liftIO (listCheckoutHolds (aeBookings env))
+  holds <- filter ((/= TestGift) . checkoutPurpose) <$> liftIO (listCheckoutHolds (aeBookings env))
   tickets <- liftIO (listTickets (aeBookings env))
   let from = addDays (1 - rangeDays range) today
       facts = bookingFacts from today holds tickets
@@ -803,7 +811,8 @@ handleCheckoutPage env = do
             para (case checkoutPurpose hold of
               BookClass s -> slotLabel s <> ". Finish checkout to confirm your place, or cancel to choose another date."
               ViaInvitation _ -> maybe "Your transferable ticket for one person. Finish payment to receive your ticket, or cancel this checkout." (\s -> slotLabel s <> ". Finish checkout to confirm your place, or cancel to choose another date.") (checkoutSlot hold)
-              BuyGift -> chProduct hold <> " as a gift. Finish payment to fill in your gift voucher, or cancel this checkout.") <>
+              BuyGift -> chProduct hold <> " as a gift. Finish payment to fill in your gift voucher, or cancel this checkout."
+              TestGift -> chProduct hold <> ": a £1 test, not valid for a class. Finish payment to fill in the voucher, or cancel this checkout.") <>
             elAttr "p" [] (elAttr "a" [("href", url), ("class", "sww-buy")] (esc "Continue to payment")) <>
             elAttr "form" [("method", "post"), ("action", "/checkout/" <> code <> "/cancel")] (
               elAttr "input" [("type", "hidden"), ("name", "csrf"), ("value", checkoutActionToken env "cancel" code)] mempty <>
@@ -815,6 +824,7 @@ handleCheckoutPage env = do
 paidPath :: CheckoutHold -> Ticket -> Text
 paidPath hold ticket = case checkoutPurpose hold of
   BuyGift -> "/gift/" <> tkCode ticket
+  TestGift -> "/gift/" <> tkCode ticket
   _ -> "/booking/" <> tkCode ticket
 
 checkoutActionToken :: AppEnv -> Text -> Text -> Text
@@ -1131,6 +1141,7 @@ reserveLesson env site code name slotId = do
       res <- liftIO $ withSite (aeStore env) $ \live ->
         redeemTicket (aeBookings env) (siteSlots live) (siteMaxWeekly live) code name slotId
       case res of
+        Left TestOnly -> oops "This voucher came from a £1 test purchase. The payment is recorded, but it is not valid for a class."
         Left CodeNotFound -> oops "That ticket code was not recognised \x2014 check it against your Stripe receipt (the code looks like XXXX-XXXX). If you have only just paid, give it a minute and try again."
         Left (AlreadyRedeemed r) ->
           oops ("This ticket is already booked in" <> maybe "." (\s -> " for " <> slotLabel s <> ".") (slotById slots (redSlotId r)) <> " If you need to change the date, get in touch.")
@@ -1203,6 +1214,74 @@ handleGiftVoucher env = do
   where
     field name = fromMaybe "" <$> formParamMaybe name
 
+-- | The owner's secret link to a £1 test of the gift checkout. Opening it
+-- continues straight to payment; the page only exists so that link previews
+-- in chat apps, which do not run scripts, cannot spend the link.
+handleGiftTest :: AppEnv -> ActionM ()
+handleGiftTest env = do
+  invitationHeaders
+  token <- captureParam "token"
+  site <- currentSite env
+  current <- liftIO (maybe (pure Nothing) (fmap Just . currentTestToken) (aeGiftTestLinks env))
+  case current of
+    Just valid | ctEq token valid -> do
+      _ <- ensureBookingAttempt env
+      htmlOf (messagePage (siteTheme site) Nothing "Gift voucher test" $
+        para "A \x00A3\&1 test of the gift checkout. The voucher it gives is not valid for a class."
+          <> elAttr "form" [("id", "sww-gift-test"), ("method", "post"), ("action", "/gift-test/" <> token)]
+               (elAttr "button" [("type", "submit"), ("class", "sww-buy")] (esc "Continue to payment"))
+          <> elAttr "script" [] (rawHtml "document.getElementById('sww-gift-test').submit();"))
+    _ -> giftTestUsed env
+
+-- | Spending the link and promising the checkout. A repeated press from the
+-- same browser resumes its checkout; anyone else needs the next link.
+handleGiftTestCheckout :: AppEnv -> ActionM ()
+handleGiftTestCheckout env = do
+  invitationHeaders
+  token <- captureParam "token"
+  originOk <- csrfFormOrigin env
+  attempt <- bookingCookieCode env
+  let quiet = env {aeAnalytics = Nothing}
+  case (aeGiftTestLinks env, attempt) of
+    (Nothing, _) -> giftTestUsed env
+    _ | not originOk -> status status403 >> text "Please open the test link itself."
+    (Just _, Nothing) -> checkoutMessage quiet status400 "Please open the test link again" "Your browser did not keep the checkout reference. No payment was started." Nothing
+    (Just links, Just code) -> do
+      previous <- liftIO (lookupCheckoutHold (aeBookings env) code)
+      case previous of
+        Just hold
+          | checkoutPurpose hold == TestGift -> runCheckout quiet hold
+          | otherwise -> checkoutMessage quiet status409 "You already have a checkout open" "Finish or cancel that checkout before starting another." (Just code)
+        Nothing -> do
+          offer <- liftIO (aeGiftTestPrice env)
+          case offer of
+            Left _ -> checkoutMessage quiet status503 "The test price could not be checked" "No payment was started and the link still works. Please try again shortly." Nothing
+            Right testPrice -> do
+              spent <- liftIO (spendTestToken links token)
+              case spent of
+                NotCurrent -> giftTestUsed env
+                NotSaved -> checkoutMessage quiet status503 "Please try again" "The next test link could not be saved, so this one still works. No payment was started." Nothing
+                Spent -> do
+                  now <- liftIO getCurrentTime
+                  let expiry = floor (utcTimeToPOSIXSeconds now) + 1860
+                  held <- liftIO (tryStorage (beginTestGiftCheckout (aeBookings env) code (tgId testPrice) (tgProduct testPrice) (tgPrice testPrice) expiry))
+                  case held of
+                    Left _ -> checkoutMessage quiet status503 "We couldn't save your checkout" "No payment was started. Take the new test link from the admin and try again." Nothing
+                    Right (Left err) -> checkoutMessage quiet status409 "Please try again" (holdErrorMessage err) Nothing
+                    Right (Right hold) -> runCheckout quiet hold
+
+giftTestUsed :: AppEnv -> ActionM ()
+giftTestUsed env = do
+  site <- currentSite env
+  status status404
+  htmlOf (simplePage (siteTheme site) Nothing "This test link has been used" "Each test link works once. The current one is in the admin, under Shop & Stripe.")
+
+-- | The link the admin shows, when the deployment has a test price.
+giftTestUrl :: AppEnv -> IO (Maybe Text)
+giftTestUrl env = case aeGiftTestLinks env of
+  Nothing -> pure Nothing
+  Just links -> Just . ((aeBaseUrl env <> "/gift-test/") <>) <$> currentTestToken links
+
 -- | The ticket behind a gift link once its payment is confirmed, or the
 -- response to give instead: still confirming, checkout ended, cancelled,
 -- already booked, or unknown.
@@ -1216,7 +1295,7 @@ paidGift env code = do
         Right (Right BookingPaid{}) -> Nothing
         Right (Right CheckoutEnded) -> Just (endedCheckoutMessage env hold status200)
         _ -> Just $ do
-          setHeader "Refresh" "5"
+          setHeader "Refresh" "2"
           checkoutMessage (env {aeAnalytics = Nothing}) status200 "Confirming your purchase" "We are checking your payment. This page updates automatically; you do not need to start another purchase." (Just code)
     Just hold -> pure (Just (endedCheckoutMessage env hold status200))
     Nothing -> pure Nothing
@@ -1240,6 +1319,10 @@ handleBookingPage env = do
   code <- captureParam "code"
   pending <- liftIO (lookupCheckoutHold (aeBookings env) code)
   case pending of
+    Just hold | checkoutPurpose hold == TestGift -> do
+      status status303
+      setHeader "Location" (TL.fromStrict ("/gift/" <> code))
+      finish
     Just hold | chState hold /= HoldReleased -> do
       result <- liftIO (tryStorage (resumeCheckout (directBooking env) hold))
       case result of
@@ -1967,7 +2050,8 @@ handleStripe env mfl = do
   site <- currentSite env
   bundle <- liftIO (loadBundle (aeSecretFile env) (aeMasterKey env))
   catalog <- liftIO (fetchCatalogFor env)
-  htmlOf (stripePage (aeBaseUrl env) site catalog bundle mfl)
+  testLink <- liftIO (giftTestUrl env)
+  htmlOf (stripePage (aeBaseUrl env) site catalog bundle testLink mfl)
 
 handleBookings :: AppEnv -> Maybe Text -> ActionM ()
 handleBookings env = renderBookings env emptyClassDraft
@@ -2268,7 +2352,8 @@ handleSaveSecrets env = do
       bundle' <- liftIO (loadBundle (aeSecretFile env) (aeMasterKey env))
       site <- currentSite env
       catalog <- liftIO (fetchCatalogFor env)
-      htmlOf (stripePage (aeBaseUrl env) site catalog bundle' mfl)
+      testLink <- liftIO (giftTestUrl env)
+      htmlOf (stripePage (aeBaseUrl env) site catalog bundle' testLink mfl)
 
 -- ---------------------------------------------------------------------------
 -- Cookies

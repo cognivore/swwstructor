@@ -58,6 +58,7 @@ module Swwstructor.Server.Booking
   , beginCheckoutHold
   , beginInvitationCheckout
   , beginGiftCheckout
+  , beginTestGiftCheckout
   , availableInvitationSlots
   , createInvitation
   , listInvitations
@@ -233,6 +234,8 @@ data RedeemError
   | SlotUnknown
   | SlotFull
   | WeekFull
+  | TestOnly
+  -- ^ the code belongs to a test purchase: recorded, never valid for a class
   deriving (Eq, Show)
 
 data BookingStore = BookingStore
@@ -251,7 +254,10 @@ data HoldState
   | HoldReleased
   deriving (Eq)
 
-data CheckoutTarget = TransferableTicket | DatedClass !SlotSpec deriving (Eq, Show)
+-- | What a checkout buys: a ticket to redeem later, a place in one class, or
+-- a test certificate (the owner's own test of the gift checkout: a real,
+-- recorded payment that never admits anyone to a class).
+data CheckoutTarget = TransferableTicket | DatedClass !SlotSpec | TestCertificate deriving (Eq, Show)
 
 -- Stripe retries must use the exact request form originally promised.
 data CheckoutRequestVersion = CheckoutRequestV1 | CheckoutRequestV2 deriving (Eq, Show)
@@ -276,15 +282,17 @@ data CheckoutHold = CheckoutHold
   deriving (Eq)
 
 checkoutSlot :: CheckoutHold -> Maybe SlotSpec
-checkoutSlot h = case chTarget h of TransferableTicket -> Nothing; DatedClass slot -> Just slot
+checkoutSlot h = case chTarget h of DatedClass slot -> Just slot; _ -> Nothing
 
 -- | Why a checkout exists, decided once from the saved promise: a class
 -- booked from the site, a purchase through an invitation (for a class or
--- for a ticket), or a gift ticket bought from the site's catalogue.
+-- for a ticket), a gift ticket bought from the site's catalogue, or the
+-- owner's test of that gift checkout.
 data CheckoutPurpose
   = BookClass !SlotSpec
   | ViaInvitation !InvitationAttribution
   | BuyGift
+  | TestGift
   deriving (Eq, Show)
 
 checkoutPurpose :: CheckoutHold -> CheckoutPurpose
@@ -292,6 +300,7 @@ checkoutPurpose h = case (chInvitation h, chTarget h) of
   (Just attribution, _) -> ViaInvitation attribution
   (Nothing, DatedClass slot) -> BookClass slot
   (Nothing, TransferableTicket) -> BuyGift
+  (Nothing, TestCertificate) -> TestGift
 
 -- Attribution is held once on the immutable purchase promise. The ordinary
 -- ticket can subsequently be transferred/redeemed without changing its source.
@@ -607,7 +616,15 @@ beginGiftCheckout store code priceId product' seats price' expiry = do
   epoch <- floor <$> getPOSIXTime
   modifyData store (admitCheckout now epoch [] 0 code TicketChoice priceId product' seats price' expiry Nothing)
 
-data TargetChoice = TicketChoice | SlotChoice !Text
+-- | Promise the owner's test of the gift checkout: the configured private
+-- test price, no places. Its ticket is refused by every redemption.
+beginTestGiftCheckout :: BookingStore -> Text -> Text -> Text -> Price -> Integer -> IO (Either HoldError CheckoutHold)
+beginTestGiftCheckout store code priceId product' price' expiry = do
+  now <- iso8601Now
+  epoch <- floor <$> getPOSIXTime
+  modifyData store (admitCheckout now epoch [] 0 code CertificateChoice priceId product' "0" price' expiry Nothing)
+
+data TargetChoice = TicketChoice | SlotChoice !Text | CertificateChoice
 
 admitCheckout :: Text -> Integer -> [SlotSpec] -> Int -> Text -> TargetChoice -> Text -> Text -> Text -> Price -> Integer -> Maybe InvitationAttribution -> BookingData -> (BookingData, Either HoldError CheckoutHold)
 admitCheckout now epoch slots maxWeekly code choice priceId product' seats price' expiry attribution old@(BookingData policy ts emails holds invitations) =
@@ -615,12 +632,16 @@ admitCheckout now epoch slots maxWeekly code choice priceId product' seats price
       sameTarget h = case (choice, chTarget h) of
         (TicketChoice, TransferableTicket) -> True
         (SlotChoice ident, DatedClass slot) -> ident == slotIdOf slot
+        (CertificateChoice, TestCertificate) -> True
         _ -> False
       matching h = sameTarget h && chPriceId h == priceId && chProduct h == product' && chSeats h == seats && chPrice h == price' && chExpiresAt h == expiry && chInvitation h == attribution
-      selected = case choice of TicketChoice -> Right TransferableTicket; SlotChoice ident -> maybe (Left HoldSlotUnknown) (Right . DatedClass) (lookup ident [(slotIdOf s, s) | s <- slots])
+      selected = case choice of
+        TicketChoice -> Right TransferableTicket
+        CertificateChoice -> Right TestCertificate
+        SlotChoice ident -> maybe (Left HoldSlotUnknown) (Right . DatedClass) (lookup ident [(slotIdOf s, s) | s <- slots])
       capacity target = case target of
-        TransferableTicket -> Right ()
         DatedClass slot -> reservationCapacity ts holds slots maxWeekly seats slot
+        _ -> Right ()
    in case [h | h <- holds, chCode h == code] of
      h : _
        | not (matching h) -> reject HoldConflict
@@ -636,7 +657,7 @@ admitCheckout now epoch slots maxWeekly code choice priceId product' seats price
            | otherwise -> case capacity target of
                Left err -> reject err
                Right () ->
-                 let canonical = case target of TransferableTicket -> TransferableTicket; DatedClass slot -> DatedClass slot {slotTaken = 0}
+                 let canonical = case target of DatedClass slot -> DatedClass slot {slotTaken = 0}; other -> other
                      h = CheckoutHold code canonical priceId product' seats price' now expiry HoldCreating attribution CheckoutRequestV2
                   in (BookingData policy ts emails (holds <> [h]) invitations, Right h)
 
@@ -695,6 +716,7 @@ confirmCheckoutHold store code paymentRef paidPrice = do
 ticketMatchesTarget :: CheckoutHold -> Ticket -> Bool
 ticketMatchesTarget hold ticket = tkSeats ticket == chSeats hold && case chTarget hold of
   TransferableTicket -> True -- A bought-ahead ticket may have been redeemed later.
+  TestCertificate -> True
   DatedClass slot -> maybe False ((== slotIdOf slot) . redSlotId) (tkRedemption ticket)
 
 -- | Only call after Stripe has established terminal-unpaid expiry/cancellation
@@ -745,6 +767,7 @@ checkedHoldFields version code target priceId product' seats price'@(Price (Cent
   | DatedClass slot <- target, (parseTimeM True defaultTimeLocale "%F" (T.unpack (slotDate slot)) :: Maybe Day) == Nothing = Left "the class date is invalid"
   | DatedClass slot <- target, (parseTimeM True defaultTimeLocale "%R" (T.unpack (slotStart slot)) :: Maybe TimeOfDay) == Nothing = Left "the class start time is invalid"
   | DatedClass slot <- target, (parseTimeM True defaultTimeLocale "%R" (T.unpack (slotEnd slot)) :: Maybe TimeOfDay) == Nothing = Left "the class end time is invalid"
+  | TestCertificate <- target = if attribution == Nothing && seats == "0" then Right () else Left "a test certificate is bought directly and holds no places"
   | seats == "all" = Right ()
   | otherwise = case reads (T.unpack seats) :: [(Int, String)] of
       [(n, "")] | n >= 1 && n <= 1000 && T.pack (show n) == seats -> Right ()
@@ -822,6 +845,7 @@ redeemTicket store slots maxWeekly code name slotId = do
      in case [t | t <- ts, matches t] of
           [] -> unchanged (Left CodeNotFound)
           (t : _)
+            | any (\h -> chCode h == tkCode t && chTarget h == TestCertificate) holds -> unchanged (Left TestOnly)
             | Just r <- tkRedemption t -> unchanged (Left (AlreadyRedeemed r))
             | otherwise ->
                 case [s | s <- slots, slotIdOf s == slotId] of
@@ -1196,6 +1220,7 @@ holdToJSON h =
         HoldReleased -> JObj [("kind", JStr "released")]
       targetFields = case chTarget h of
         TransferableTicket -> [("target", string "transferable")]
+        TestCertificate -> [("target", string "certificate")]
         DatedClass slot -> [("slot", slotToJSON slot)]
    in JObj $
         [("code", string (chCode h))] <> targetFields <>
@@ -1228,6 +1253,7 @@ holdFromJSON v = do
       sv <- v .: "slot"
       DatedClass <$> (SlotSpec <$> txt sv "date" <*> txt sv "start" <*> txt sv "end" <*> txt sv "area" <*> int sv "capacity" <*> pure 0 <*> txt sv "description")
     Just (JStr "transferable") | v .:? "slot" == Nothing -> Right TransferableTicket
+    Just (JStr "certificate") | v .:? "slot" == Nothing -> Right TestCertificate
     _ -> Left "checkout hold target is unsupported or ambiguous"
   priceId <- txt v "priceId"
   product' <- txt v "product"

@@ -34,7 +34,8 @@ import Swwstructor.Server.CompensationStripe
 import qualified Swwstructor.Server.Invitation as Inv
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
 import Swwstructor.Server.GiftVoucher (parseVoucherTemplate)
-import Swwstructor.Server.InvitationStripe (InvitationPrice (..), validateInvitationPrice)
+import Swwstructor.Server.InvitationStripe (InvitationPrice (..), TestGiftPrice (..), validateInvitationPrice, validateTestGiftPrice)
+import Swwstructor.Server.GiftTestLink (currentTestToken, openTestLinks)
 import Swwstructor.Server.Notify (BookingCtx (..), siteSlots)
 import Swwstructor.Server.PaymentCodes (newPaymentCodeStore)
 import Swwstructor.Server.SecretStore (SecretBundle (..), SecretValue (..), emptyBundle, genMasterKey, saveBundle)
@@ -130,6 +131,8 @@ exercise dir = do
         , aeInvitationPrice = \tier -> pure (Right (InvitationPrice (case tier of Inv.Friend -> "price_friend"; Inv.Partner -> "price_partner"; Inv.Custom _ -> "prod_private") "Mochi class invitation"))
         , aeInvitationArtwork = artwork
         , aeGiftVoucher = Nothing
+        , aeGiftTestLinks = Nothing
+        , aeGiftTestPrice = pure (Left "fixture: no gift test price")
         , aeCompensation = CompensationStripe
             (\t ordinary -> do
               settled <- readIORef refunded
@@ -788,11 +791,11 @@ exercise dir = do
   check "a gift purchase needs the page's signed attempt" (status noAttempt == 400)
   buyer <- newCookie
   let gift = codeOf buyer
-  bought <- buy buyer double
-  check "Buy opens Stripe's checkout" (status bought == 303 && maybe False (BS.isPrefixOf "https://checkout.stripe.com/") (lookup hLocation (simpleHeaders bought)))
+  giftBought <- buy buyer double
+  check "Buy opens Stripe's checkout" (status giftBought == 303 && maybe False (BS.isPrefixOf "https://checkout.stripe.com/") (lookup hLocation (simpleHeaders giftBought)))
   pressedAgain <- buy buyer double
   check "pressing Buy again reuses the same checkout"
-    (status pressedAgain == 303 && lookup hLocation (simpleHeaders pressedAgain) == lookup hLocation (simpleHeaders bought))
+    (status pressedAgain == 303 && lookup hLocation (simpleHeaders pressedAgain) == lookup hLocation (simpleHeaders giftBought))
   otherGift <- buy buyer single
   check "a different gift waits for the open checkout" (status otherGift == 409)
   giftCreates <- filter ((== Just gift) . lookup "metadata[sww_code]") <$> readIORef creates
@@ -810,7 +813,7 @@ exercise dir = do
     (lookup "payment_intent_data[metadata][sww_flow]" giftParameters == Just "gift" && lookup "payment_intent_data[metadata][sww_seats]" giftParameters == Just "2")
   waiting <- giftPage gift
   check "before payment the voucher page waits for Stripe"
-    (status waiting == 200 && "Confirming your purchase" `T.isInfixOf` textOf waiting && lookup "Refresh" (simpleHeaders waiting) == Just "5")
+    (status waiting == 200 && "Confirming your purchase" `T.isInfixOf` textOf waiting && lookup "Refresh" (simpleHeaders waiting) == Just "2")
   early <- printVoucher gift [] [("for", "Ann")]
   check "no voucher prints before payment" (lookup hContentType (simpleHeaders early) /= Just "application/pdf" && "Confirming your purchase" `T.isInfixOf` textOf early)
   atomicModifyIORef' sessions (\existing -> (M.adjust (\s -> s {dsState = SessionPaid "pi_gift_voucher" (price GBP 150)}) gift existing, ()))
@@ -855,6 +858,75 @@ exercise dir = do
   plainGift <- get (path "/gift/" secondGift "")
   missing <- giftPage "ZZZZ-9999"
   check "an unknown gift link is not found" (status missing == 404 && status plainGift == 303)
+  -- The owner's £1 test: a rotating secret link through the same checkout.
+  links <- openTestLinks (dir </> "gift-test-link")
+  firstToken <- currentTestToken links
+  sameToken <- currentTestToken =<< openTestLinks (dir </> "gift-test-link")
+  check "the test link is a long secret that survives a restart" (firstToken == sameToken && T.length firstToken == 48)
+  testApp <- scottyApp (swwApp env {aeGiftVoucher = Just voucher, aeGiftTestLinks = Just links, aeGiftTestPrice = pure (Right (TestGiftPrice "price_gift_test" "Gift voucher test" (price GBP 1)))})
+  let testRequest method requestPath headers body = runSession (srequest (SRequest ((setPath defaultRequest requestPath) {requestMethod = method, requestHeaders = headers}) body)) testApp
+      testLink token = TE.encodeUtf8 ("/gift-test/" <> token)
+      startTest cookie token = testRequest methodPost (testLink token) [("Cookie", cookie), (hContentType, "application/x-www-form-urlencoded"), ("Origin", "null")] ""
+  wrongLink <- testRequest methodGet (testLink "0000") [] ""
+  check "an unknown test link is not found" (status wrongLink == 404)
+  opened <- testRequest methodGet (testLink firstToken) [] ""
+  let tester = maybe "" (BC.takeWhile (/= ';')) (lookup "Set-Cookie" (simpleHeaders opened))
+      testCode = codeOf tester
+  check "the test link continues straight to payment, sending no referrer"
+    (status opened == 200 && "document.getElementById('sww-gift-test').submit();" `T.isInfixOf` textOf opened
+      && "sww_booking=" `BS.isPrefixOf` tester && lookup "Referrer-Policy" (simpleHeaders opened) == Just "no-referrer")
+  unspent <- currentTestToken links
+  check "opening the link alone does not spend it" (unspent == firstToken)
+  paying <- startTest tester firstToken
+  rotated <- currentTestToken links
+  check "starting the test checkout opens Stripe and replaces the link"
+    (status paying == 303 && maybe False (BS.isPrefixOf "https://checkout.stripe.com/") (lookup hLocation (simpleHeaders paying)) && rotated /= firstToken)
+  rotatedOnDisk <- currentTestToken =<< openTestLinks (dir </> "gift-test-link")
+  check "the replacement link is saved" (rotatedOnDisk == rotated)
+  pressedTwice <- startTest tester firstToken
+  check "a second press from the same browser resumes its checkout"
+    (status pressedTwice == 303 && lookup hLocation (simpleHeaders pressedTwice) == lookup hLocation (simpleHeaders paying))
+  someoneElse <- newCookie
+  reused <- startTest someoneElse firstToken
+  check "a used link buys nothing for anyone else" (status reused == 404 && "has been used" `T.isInfixOf` textOf reused)
+  testCreates <- filter ((== Just testCode) . lookup "metadata[sww_code]") <$> readIORef creates
+  testParameters <- case testCreates of
+    [one] -> pure one
+    _ -> fail "The test checkout must be created exactly once."
+  check "the test sells the private £1 price through the gift request"
+    (lookup "line_items[0][price]" testParameters == Just "price_gift_test"
+      && lookup "payment_intent_data[metadata][sww_flow]" testParameters == Just "gift"
+      && lookup "payment_intent_data[metadata][sww_seats]" testParameters == Just "0"
+      && lookup "success_url" testParameters == Just ("https://okashi-school.com/gift/" <> testCode)
+      && lookup "payment_intent_data[description]" testParameters == Just ("Fill in your gift voucher: https://okashi-school.com/gift/" <> testCode))
+  atomicModifyIORef' sessions (\existing -> (M.adjust (\s -> s {dsState = SessionPaid "pi_gift_test" (price GBP 1)}) testCode existing, ()))
+  testLanding <- testRequest methodGet (path "/gift/" testCode "") [] ""
+  check "the paid test lands on the same voucher page"
+    (status testLanding == 200 && ("<tspan data-slot=\"code\">" <> testCode <> "</tspan>") `T.isInfixOf` textOf testLanding)
+  classAttempt <- request methodPost "/schedule" [(hContentType, "application/x-www-form-urlencoded")] (form [("code", testCode), ("name", "Ann"), ("slot", slotIdOf later)])
+  check "a test voucher is never valid for a class" (status classAttempt == 400 && "test purchase" `T.isInfixOf` textOf classAttempt)
+  testBooking <- testRequest methodGet (path "/booking/" testCode "") [] ""
+  check "a test voucher's booking link opens its voucher"
+    (status testBooking == 303 && lookup hLocation (simpleHeaders testBooking) == Just (path "/gift/" testCode ""))
+  ownerLogin <- testRequest methodPost "/admin/login" [(hContentType, "application/x-www-form-urlencoded")] (form [("password", "fixture-password")])
+  let owner = maybe "" (BC.takeWhile (/= ';')) (lookup "Set-Cookie" (simpleHeaders ownerLogin))
+  shop <- testRequest methodGet "/admin/stripe" [("Cookie", owner)] ""
+  check "the admin shows the current test link, never a used one"
+    (status shop == 200 && ("/gift-test/" <> rotated) `T.isInfixOf` textOf shop && not (firstToken `T.isInfixOf` textOf shop))
+  restarted <- newBookingStore (dir </> "bookings.json")
+  savedTest <- lookupCheckoutHold restarted testCode
+  stillRefused <- redeemTicket restarted slots 0 testCode "Ann" (slotIdOf later)
+  check "a test checkout stays a test across a restart"
+    (fmap checkoutPurpose savedTest == Just TestGift && either (== TestOnly) (const False) stillRefused)
+  let testPrice amount purpose seats visibility = JObj
+        [("id", JStr "price_gift_test"), ("active", JBool True), ("type", JStr "one_time"), ("billing_scheme", JStr "per_unit")
+        , ("currency", JStr "gbp"), ("unit_amount", JNum amount)
+        , ("product", JObj [("id", JStr "prod_okashi_gift_test_v1"), ("active", JBool True), ("name", JStr "Gift voucher test")
+          , ("metadata", JObj [("sww_purpose", JStr purpose), ("sww_seats", JStr seats), ("sww_visibility", JStr visibility)])])]
+      accepted = either (const False) (const True) . validateTestGiftPrice "price_gift_test"
+  check "only a private £1 test price for no places is accepted"
+    (accepted (testPrice 100 "gift-test" "0" "private")
+      && not (any accepted [testPrice 8000 "gift-test" "0" "private", testPrice 100 "invitation" "0" "private", testPrice 100 "gift-test" "1" "private", testPrice 100 "gift-test" "0" "public"]))
   parserChecks
   priceCatalogChecks
   invitationPriceChecks

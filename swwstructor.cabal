@@ -86,6 +86,7 @@ executable swwstructor-server
     Swwstructor.Server.CompensationStripe
     Swwstructor.Server.InvitationArtwork
     Swwstructor.Server.GiftVoucher
+    Swwstructor.Server.GiftTestLink
     Swwstructor.Server.InvitationView
     Swwstructor.Server.InvitationStripe
     Swwstructor.Server.Insights
@@ -113,6 +114,7 @@ executable swwstructor-server
     , wai
     , wai-extra
     , warp
+    , unix
 
 -- The acceptance tests, including the NYT-style front-page benchmark. Pure
 -- (base + containers + text + the engine + this library), hand-rolled harness,
@@ -186,6 +188,7 @@ test-suite payment-code-test
     Swwstructor.Server.CompensationStripe
     Swwstructor.Server.InvitationArtwork
     Swwstructor.Server.GiftVoucher
+    Swwstructor.Server.GiftTestLink
     Swwstructor.Server.InvitationView
     Swwstructor.Server.InvitationStripe
     Swwstructor.Server.Insights
@@ -212,6 +215,7 @@ test-suite payment-code-test
     , wai
     , wai-extra
     , warp
+    , unix
 
 test-suite direct-booking-test
   import:           warnings
@@ -269,6 +273,7 @@ test-suite direct-checkout-test
     Swwstructor.Server.CompensationStripe
     Swwstructor.Server.InvitationArtwork
     Swwstructor.Server.GiftVoucher
+    Swwstructor.Server.GiftTestLink
     Swwstructor.Server.InvitationView
     Swwstructor.Server.InvitationStripe
     Swwstructor.Server.Insights
@@ -295,6 +300,7 @@ test-suite direct-checkout-test
     , wai
     , wai-extra
     , warp
+    , unix
 
 
 test-suite invitation-test
