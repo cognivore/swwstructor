@@ -87,6 +87,7 @@ import Swwstructor.Content
   ( Availability (OnSale)
   , PageSpec (PageSpec, pagePath, pageSections, pageTitle)
   , Partial (partialSections)
+  , ScheduleProjection (ScheduleProjection)
   , SectionSpec (Contact, ScheduleClass, StripeCatalog, UpcomingClasses)
   , SiteSpec (siteFooter, sitePages, sitePartials, siteTheme)
   , SlotSpec (slotArea, slotDate, slotDescription, slotEnd, slotStart, slotTaken, slotCap)
@@ -306,15 +307,18 @@ currentSiteResolved env = do
       decorate s = s {slotArea = venueLocation venues (slotArea s)}
       -- one venue lookup for both card kinds, on the authored area
       compassOf s = vnCompass =<< venueForArea venues (slotArea s)
+      resolveFilter f = f {afArea = venueLocation venues (afArea f)}
+      -- the redemption form's venue chips are the booking widgets' own
+      venueChips = nubBy ((==) `on` afArea) [resolveFilter f | UpcomingClasses _ _ _ fs _ <- allSectionsOf site0, f <- fs]
       fill (StripeCatalog title intro) | not (null items) = catalogSection title intro items
       fill (ScheduleClass title intro weekly ss _) =
         -- 'visible' repeats a class listed by two schedule sections; a
         -- section shows each of its own classes once
         let shown = nubBy ((==) `on` slotIdOf) [s | s <- visible, slotIdOf s `elem` map slotIdOf ss]
          in ScheduleClass title intro weekly (map decorate shown)
-              (M.fromList [(slotIdOf s, c) | s <- shown, Just c <- [compassOf s]])
+              (ScheduleProjection (M.fromList [(slotIdOf s, c) | s <- shown, Just c <- [compassOf s]]) venueChips)
       fill (UpcomingClasses title intro prices filters _) =
-        UpcomingClasses title intro prices [f {afArea = venueLocation venues (afArea f)} | f <- filters]
+        UpcomingClasses title intro prices (map resolveFilter filters)
           [ ClassOffer (decorate s) options (compassOf s)
           | s <- sortOn (\slot -> (slotDate slot, slotStart slot)) visible
           , slotTaken s < slotCap s

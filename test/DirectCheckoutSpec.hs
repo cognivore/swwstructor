@@ -206,6 +206,8 @@ exercise dir = do
   check "a class on two schedule sections gets one redemption card"
     (map cardsFor [first, lastPlace, later] == [1, 1, 1])
   check "a past class gets no redemption card" (cardsFor past == 0)
+  check "the redemption cards sit in the booking widget's class window"
+    ("data-upcoming-mode=\"redeem\"" `T.isInfixOf` redeemHtml && T.count " data-class-index=\"" redeemHtml == 3 && not ("aria-checked=\"true\"" `T.isInfixOf` redeemHtml))
   check "the redemption page stays out of the navigation" (not ("href=\"/redeem\"" `T.isInfixOf` redeemHtml) && not ("href=\"/redeem\"" `T.isInfixOf` textOf classesPage))
   redeemStage <- get "/layout?w=760&path=/redeem"
   check "a resized redemption page relays out the same form"

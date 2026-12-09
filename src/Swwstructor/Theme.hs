@@ -292,6 +292,13 @@ themeCss th =
         , ".sww-slotcard-area{display:block;font-size:12px;line-height:1.4;color:var(--sww-muted);margin:auto 0 0;padding:6px 0 0;}"
         , ".sww-slotcard-free{display:block;font-style:normal;font-size:10px;font-weight:700;padding-right:26px;"
         , "  letter-spacing:.07em;text-transform:uppercase;color:var(--sww-accent);margin:4px 0 0;}"
+        -- The scripted redemption window: the booking widget's three cards
+        -- around an anchor (one on a phone, below), its strip and chips.
+        , ".sww-redeem-window{margin:4px 0 20px;}"
+        , ".sww-redeem-window .sww-slots{margin:0;}"
+        , ".sww-upcoming-enhanced .sww-slots{display:flex;justify-content:center;}"
+        , ".sww-upcoming-enhanced .sww-slotcard{flex:0 1 calc((100% - 36px) / 3);}"
+        , ".sww-upcoming-enhanced .sww-slotcard:not(.sww-class-inwin){display:none;}"
         , ".sww-schednote{font-size:13px;color:var(--sww-muted);margin:0 0 12px;}"
         , ".sww-schedsoldout{color:var(--sww-fg);font-weight:600;}"
         , ".sww-schedfields{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 14px;}"
@@ -306,19 +313,27 @@ themeCss th =
         , ".sww-upcoming-heading{text-align:center;margin:0 0 18px;}"
         , ".sww-upcoming-heading h1{font:600 clamp(28px,3.2vw,38px)/1.05 var(--sww-display);letter-spacing:-.02em;margin:0 0 7px;}"
         , ".sww-upcoming-heading>p{font-size:14px;line-height:1.4;margin:0;color:var(--sww-muted);}"
-        , ".sww-class-dates,.sww-class-filters{display:none;}"
+        , ".sww-class-strip,.sww-class-month,.sww-class-filters{display:none;}"
         -- Enhanced (scripted) view: three cards around the visitor's anchor,
         -- a thin strip of DD / MM squares beneath, then the venue chips.
         , ".sww-upcoming-enhanced .sww-class-card:not(.sww-class-inwin){display:none;}"
         -- a filtered view of one or two classes stays centred, not left-packed
         , ".sww-upcoming-enhanced .sww-class-cards{display:flex;justify-content:center;}"
         , ".sww-upcoming-enhanced .sww-class-card{flex:0 1 calc((100% - 32px) / 3);}"
-        , ".sww-upcoming-enhanced .sww-class-dates{display:flex;flex-wrap:wrap;justify-content:center;gap:4px;margin:12px 0 0;}"
+        -- one row of date squares, paged between quiet arrows; the month(s)
+        -- of the page beneath
+        , ".sww-upcoming-enhanced .sww-class-strip{display:flex;align-items:center;justify-content:center;gap:6px;margin:12px 0 0;}"
+        , ".sww-class-dates{display:flex;flex-wrap:nowrap;gap:4px;}"
+        , ".sww-class-page{appearance:none;flex:none;width:34px;height:46px;padding:0 0 3px;font:400 26px/1 var(--sww-display);color:var(--sww-fg);border:0;background:transparent;cursor:pointer;}"
+        , ".sww-class-page:disabled{opacity:.22;cursor:default;}"
+        , ".sww-class-page[hidden]{display:none;}"
+        , ".sww-upcoming-enhanced .sww-class-month{display:block;text-align:center;font-size:11px;letter-spacing:.04em;color:var(--sww-muted);margin:6px 0 0;}"
         , ".sww-class-date{appearance:none;flex:none;width:46px;height:46px;padding:0;font:600 11px/1 var(--sww-body);font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--sww-fg);border:1px solid var(--sww-border);border-radius:0;background:transparent;cursor:pointer;}"
         , ".sww-class-date[hidden]{display:none;}"
         , ".sww-class-date.sww-class-date-inwin{border-color:var(--sww-accent);color:var(--sww-accent);}"
         , ".sww-class-date[aria-checked=true]{color:var(--sww-bg);background:var(--sww-accent);border-color:var(--sww-accent);}"
-        , ".sww-upcoming-enhanced .sww-class-filters{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;margin:10px 0 0;}"
+        -- the venue chips lead, visible before any card
+        , ".sww-upcoming-enhanced .sww-class-filters{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;margin:0 0 14px;}"
         , ".sww-class-filter{appearance:none;font:600 12px/1.2 var(--sww-body);color:var(--sww-fg);border:1px solid var(--sww-border);border-radius:999px;background:transparent;min-height:32px;padding:6px 14px;cursor:pointer;}"
         , ".sww-class-filter[aria-pressed=true]{color:var(--sww-bg);background:var(--sww-accent);border-color:var(--sww-accent);}"
         , ".sww-class-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;}"
@@ -357,7 +372,9 @@ themeCss th =
         , ".sww-class-cards{grid-template-columns:1fr;gap:12px;}"
         , ".sww-upcoming-enhanced .sww-class-card:not(.sww-class-current){display:none;}"
         , ".sww-upcoming-enhanced .sww-class-card{flex-basis:100%;}"
-        , ".sww-upcoming-enhanced .sww-class-dates{margin-top:10px;}"
+        , ".sww-upcoming-enhanced .sww-slotcard:not(.sww-class-current){display:none;}"
+        , ".sww-upcoming-enhanced .sww-slotcard{flex-basis:100%;}"
+        , ".sww-upcoming-enhanced .sww-class-strip{margin-top:10px;}"
         , ".sww-class-date{width:44px;height:44px;}"
         -- one card at a time here: only the anchor square is marked
         , ".sww-class-date.sww-class-date-inwin:not([aria-checked=true]){border-color:var(--sww-border);color:var(--sww-fg);}"

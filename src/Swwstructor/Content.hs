@@ -30,6 +30,8 @@ module Swwstructor.Content
     -- * Sections, pages, sites
   , HeroContent (..)
   , SectionSpec (..)
+  , ScheduleProjection (..)
+  , noProjection
   , scheduleClass
   , PageSpec (..)
   , Partial (..)
@@ -185,10 +187,10 @@ data SectionSpec
     -- optional intro, a per-week session cap — 0 for none — and the
     -- owner-defined slots). A buyer's checkout issues a ticket; this section
     -- lets them cash it in for a concrete slot. The server injects live
-    -- availability into 'slotTaken' at render time, and the last field: each
-    -- slot's venue compass point by 'slotIdOf', a transient projection of
-    -- the venue book that is never owner content and never persisted.
-    ScheduleClass !(Maybe Text) !(Maybe Text) !Int ![SlotSpec] !(Map Text Compass)
+    -- availability into 'slotTaken' at render time, and the last field: a
+    -- transient 'ScheduleProjection' that is never owner content and never
+    -- persisted.
+    ScheduleClass !(Maybe Text) !(Maybe Text) !Int ![SlotSpec] !ScheduleProjection
   | -- | Dated checkout. Prices are explicitly permitted owner configuration;
     -- offers are a transient server projection of the schedule and catalogue.
     -- Area filters are owner-named venue chips (label + slot area).
@@ -261,10 +263,23 @@ allSectionsOf :: SiteSpec -> [SectionSpec]
 allSectionsOf site =
   concatMap pageSections (sitePages site) <> concatMap partialSections (sitePartials site)
 
+-- | What the server adds to a \"schedule a class\" section when it serves a
+-- page: each slot's venue compass point by 'slotIdOf', and the venue chips —
+-- the owner's booking-section filters, their areas resolved like slot areas.
+data ScheduleProjection = ScheduleProjection
+  { spCompasses :: !(Map Text Compass)
+  , spFilters :: ![AreaFilter]
+  }
+  deriving (Eq, Show)
+
+-- | Authored content carries no projection.
+noProjection :: ScheduleProjection
+noProjection = ScheduleProjection M.empty []
+
 -- | An owner-authored \"schedule a class\" section: title, intro, weekly
--- cap and slots, with no server projection yet (no venue compass points).
+-- cap and slots, with no server projection yet.
 scheduleClass :: Maybe Text -> Maybe Text -> Int -> [SlotSpec] -> SectionSpec
-scheduleClass title intro maxWeekly slots = ScheduleClass title intro maxWeekly slots M.empty
+scheduleClass title intro maxWeekly slots = ScheduleClass title intro maxWeekly slots noProjection
 
 -- | Where the hidden ticket-redemption page lives: a fixed address for QR
 -- codes and printed links, never added to the navigation.
@@ -276,8 +291,9 @@ redeemPath = "/redeem"
 -- it where the section lives and the classes stay in one place. Title and
 -- intro come from the first such section; the classes are every section's
 -- (once each), under the largest weekly cap — the same schedule the
--- @\/schedule@ handler redeems against. 'Nothing' when the site has no
--- redemption section. Callers let an owner page at the same path win.
+-- @\/schedule@ handler redeems against — with every compass point and venue
+-- chip (once per area). 'Nothing' when the site has no redemption section.
+-- Callers let an owner page at the same path win.
 redeemPage :: SiteSpec -> Maybe PageSpec
 redeemPage site = case [(t, i, mw, ss, cs) | ScheduleClass t i mw ss cs <- allSectionsOf site] of
   [] -> Nothing
@@ -287,7 +303,10 @@ redeemPage site = case [(t, i, mw, ss, cs) | ScheduleClass t i mw ss cs <- allSe
      in Just
           ( PageSpec redeemPath (heading <> " \x2014 " <> siteTitle site)
               [ ScheduleClass (Just heading) intro (maximum [mw | (_, _, mw, _, _) <- sections]) slots
-                  (M.unions [cs | (_, _, _, _, cs) <- sections])
+                  ( ScheduleProjection
+                      (M.unions [spCompasses p | (_, _, _, _, p) <- sections])
+                      (nubBy ((==) `on` afArea) [f | (_, _, _, _, p) <- sections, f <- spFilters p])
+                  )
               ]
           )
 

@@ -375,11 +375,14 @@ class BlockSym repr where
   -- | The ticket-redemption form: one card per bookable class (live
   -- \"spots free\"; full or week-capped classes disappear) showing where it
   -- is, its title and its address, then ticket code + preferred name —
-  -- nothing personal — POSTing to @\/schedule@. Plain HTML — no client JS,
-  -- so it survives the relayout stage swap by construction
-  -- (form-post-and-navigate, like 'buyButton'). The 'Int' is the per-week
+  -- nothing personal — POSTing to @\/schedule@. The cards sit in the same
+  -- class window as 'upcomingClasses' (the key namespaces it): with script,
+  -- three around an anchor (one on a phone), a DD \/ MM strip that picks a
+  -- class, and venue chips from the area filters; without script, every
+  -- card in a grid. Either way the choice is the form's own radio, so it is
+  -- form-post-and-navigate like 'buyButton'. The 'Int' is the per-week
   -- session cap (0 = none).
-  scheduleForm :: Int -> [RedeemSlot] -> repr
+  scheduleForm :: Text -> Int -> [AreaFilter] -> [RedeemSlot] -> repr
 
   -- | Compact dated checkout. The key namespaces accessible date controls.
   upcomingClasses :: Text -> Maybe Text -> Maybe Text -> [AreaFilter] -> [ClassOffer] -> repr
@@ -411,7 +414,7 @@ data Block
   | BMuted !Block
   | BLinkText !Text !Text
   | BEmailReveal
-  | BScheduleForm !Int ![RedeemSlot]
+  | BScheduleForm !Text !Int ![AreaFilter] ![RedeemSlot]
   | BUpcomingClasses !Text !(Maybe Text) !(Maybe Text) ![AreaFilter] ![ClassOffer]
   | BRuleLine
   deriving (Eq, Show)
@@ -458,7 +461,7 @@ buildBlock (BNotOfferedButton l) = notOfferedButton l
 buildBlock (BMuted b) = muted (buildBlock b)
 buildBlock (BLinkText l h) = linkText l h
 buildBlock BEmailReveal = emailReveal
-buildBlock (BScheduleForm mw slots) = scheduleForm mw slots
+buildBlock (BScheduleForm key mw filters slots) = scheduleForm key mw filters slots
 buildBlock (BUpcomingClasses key title intro filters offers) = upcomingClasses key title intro filters offers
 buildBlock BRuleLine = ruleLine
 
@@ -531,7 +534,7 @@ instance BlockSym HtmlBlock where
           <> elAttr "noscript" [] (esc "Please enable JavaScript to see the address (spam protection).")
       )
         <> rawHtml powClientJs
-  scheduleForm maxWeekly classes =
+  scheduleForm key maxWeekly filters classes =
     HtmlBlock $
       elAttr "form" [("class", "sww-sched"), ("id", "redeem"), ("method", "post"), ("action", "/schedule")] $
         cards
@@ -549,19 +552,27 @@ instance BlockSym HtmlBlock where
       -- week-capped) ones are simply absent.
       slots = map rsSlot classes
       offered = sortOn (\c -> (slotDate (rsSlot c), slotStart (rsSlot c))) (filter (slotVisible maxWeekly slots . rsSlot) classes)
+      offeredSlots = map rsSlot offered
+      -- No square starts checked: nothing is chosen until the visitor picks.
       cards
         | null offered = mempty
-        | otherwise = elAttr "div" [("class", "sww-slots")] (htmlConcat (map slotCard offered))
+        | otherwise =
+            elAttr "div" [("class", "sww-upcoming sww-redeem-window"), ("data-upcoming", key), ("data-upcoming-mode", "redeem"), ("role", "group"), ("aria-label", "Classes")] (
+              classFilterChips key filters offeredSlots
+                <> elAttr "div" [("class", "sww-slots")] (htmlConcat (zipWith slotCard [0 :: Int ..] offered))
+                <> classDateStrip key Nothing offeredSlots
+            )
       -- The head mirrors a class card: the date at left, the venue's
       -- compass point top right; then the class title and its address.
-      slotCard (RedeemSlot s compass) =
+      slotCard n (RedeemSlot s compass) =
         let left = slotsLeft s
             freeLabel
               | left == 1 = "1 spot free"
               | otherwise = T.pack (show left) <> " spots free"
             (dow, dayNum, monthYear) = slotCardDate (slotDate s)
             descLines = filter (not . T.null) (map T.strip (T.lines (slotDescription s)))
-         in elAttr "label" [("class", "sww-slotcard")] $
+         in elAttr "label" ([("class", "sww-slotcard"), ("id", classCardId key n), ("data-class-card", T.pack (show n))]
+              <> maybe [] (\i -> [("data-class-filter", T.pack (show i))]) (classFilterOf filters s)) $
               voidElAttr "input" [("type", "radio"), ("name", "slot"), ("value", slotIdOf s), ("required", "required")]
                 <> elAttr "span" [("class", "sww-slotcard-head")] (
                   elAttr "span" [("class", "sww-slotcard-when")] (
@@ -588,49 +599,19 @@ instance BlockSym HtmlBlock where
               <> esc " or " <> elAttr "a" [("href", "/contact"), ("class", "sww-link")] (esc "get in touch") <> esc "."
           )
           else
-            elAttr "div" [("class", "sww-class-cards")] (htmlConcat (zipWith offerCard [0 :: Int ..] offers))
-              <> elAttr "div" [("class", "sww-class-dates"), ("role", "radiogroup"), ("aria-label", "Class dates")] (htmlConcat (zipWith dateTab [0 :: Int ..] offers))
-              <> (if length chips < 2 then mempty
-                    else elAttr "div" [("class", "sww-class-filters"), ("role", "group"), ("aria-label", "Filter classes by venue")] (htmlConcat chips))
+            classFilterChips key filters (map coSlot offers)
+              <> elAttr "div" [("class", "sww-class-cards")] (htmlConcat (zipWith offerCard [0 :: Int ..] offers))
+              <> classDateStrip key (Just 0) (map coSlot offers)
               <> elAttr "p" [("class", "sww-upcoming-links")] (
                 esc "Buying for someone else? " <> elAttr "a" [("href", "/gifts"), ("class", "sww-link")] (esc "Give a ticket")
                   <> esc " or "
                   <> elAttr "a" [("href", "/classes#redeem"), ("class", "sww-link")] (esc "Redeem a ticket")
               )
     where
-      cardId n = key <> "-class-" <> T.pack (show n)
+      cardId = classCardId key
       dateLabel s = let (_, day, monthYear) = slotCardDate (slotDate s)
                     in day <> " " <> T.takeWhile (/= ' ') monthYear
-      -- @YYYY-MM-DD@ -> @DD / MM@: the compact strip label
-      dayMonth d = case isoParts d of
-        Just (_, m, dd) -> two dd <> " / " <> two m
-        Nothing -> d
-      two n = T.justifyRight 2 '0' (T.pack (show n))
-      -- the first owner filter whose (resolved) area is this slot's area
-      filterOf s = lookup (slotArea s) (zip (map afArea filters) [0 :: Int ..])
-      chips =
-        [ elAttr "button"
-            [("type", "button"), ("class", "sww-class-filter"), ("aria-pressed", "false"),
-             ("id", key <> "-filter-" <> T.pack (show n)),
-             ("data-class-filter-chip", T.pack (show n))]
-            (esc (afLabel f))
-        | (n, f) <- zip [0 :: Int ..] filters
-        , any (\o -> filterOf (coSlot o) == Just n) offers
-        ]
-      -- The accessible name starts with the visible DD / MM (label in name)
-      -- and adds the weekday, full date and time, so two classes on one day
-      -- stay distinguishable.
-      dateTab n offer =
-        let s = coSlot offer
-            (dow, day, monthYear) = slotCardDate (slotDate s)
-            full = dow <> " " <> day <> " " <> monthYear <> ", " <> slotStart s
-         in elAttr "button"
-              [("type", "button"), ("role", "radio"), ("class", "sww-class-date"),
-               ("id", cardId n <> "-tab"), ("aria-controls", cardId n),
-               ("aria-label", dayMonth (slotDate s) <> ", " <> full), ("title", full),
-               ("aria-checked", if n == 0 then "true" else "false"),
-               ("tabindex", if n == 0 then "0" else "-1"), ("data-class-index", T.pack (show n))]
-              (esc (dayMonth (slotDate s)))
+      filterOf = classFilterOf filters
       offerCard n offer =
         let s = coSlot offer
             options = sortOn ctoSeats (filter (\o -> ctoSeats o > 0 && ctoSeats o <= slotsLeft s) (coOptions offer))
@@ -679,6 +660,69 @@ instance BlockSym HtmlBlock where
                 <> voidElAttr "input" [("type", "hidden"), ("name", "expectedCurrency_" <> ctoPriceId option), ("value", currencyCode currency)]
             )
   ruleLine = HtmlBlock $ elAttr "hr" [("class", "sww-rule")] mempty
+
+-- | A dated card's id in a class window, namespaced by its widget's key.
+classCardId :: Text -> Int -> Text
+classCardId key n = key <> "-class-" <> T.pack (show n)
+
+-- | The first owner filter whose (resolved) area is this slot's area.
+classFilterOf :: [AreaFilter] -> SlotSpec -> Maybe Int
+classFilterOf filters s = lookup (slotArea s) (zip (map afArea filters) [0 :: Int ..])
+
+-- | The DD \/ MM strip under a class window: one radio-like square per card,
+-- in card order, controlling the card it names. The script shows it as a
+-- single row, a page of squares at a time between earlier \/ later arrows,
+-- with the page's month(s) beneath; however many classes there are, it
+-- never grows past one row. @checked@ is the square marked at first (the
+-- booking widget's anchor), or none (the redemption form, where nothing is
+-- chosen yet); that square, else the first, is the one in the tab order.
+-- The accessible name starts with the visible DD \/ MM (label in name) and
+-- adds the weekday, full date and time, so two classes on one day stay
+-- distinguishable.
+classDateStrip :: Text -> Maybe Int -> [SlotSpec] -> Html
+classDateStrip key checked slots =
+  elAttr "div" [("class", "sww-class-strip")] (
+    pager "earlier" "-1" "Earlier dates" "\x2039"
+      <> elAttr "div" [("class", "sww-class-dates"), ("role", "radiogroup"), ("aria-label", "Class dates")] (htmlConcat (zipWith tab [0 :: Int ..] slots))
+      <> pager "later" "1" "Later dates" "\x203A"
+  )
+    <> elAttr "p" [("class", "sww-class-month"), ("aria-live", "polite")] mempty
+  where
+    pager suffix step name glyph =
+      elAttr "button" [("type", "button"), ("class", "sww-class-page"), ("id", key <> "-dates-" <> suffix), ("data-class-page", step), ("aria-label", name)] (esc glyph)
+    tab n s =
+      let (dow, day, monthYear) = slotCardDate (slotDate s)
+          full = dow <> " " <> day <> " " <> monthYear <> ", " <> slotStart s
+       in elAttr "button"
+            [("type", "button"), ("role", "radio"), ("class", "sww-class-date"),
+             ("id", classCardId key n <> "-tab"), ("aria-controls", classCardId key n),
+             ("aria-label", dayMonth (slotDate s) <> ", " <> full), ("title", full),
+             ("aria-checked", if Just n == checked then "true" else "false"),
+             ("tabindex", if n == maybe 0 id checked then "0" else "-1"), ("data-class-index", T.pack (show n)),
+             ("data-month", monthYear)]
+            (esc (dayMonth (slotDate s)))
+    -- @YYYY-MM-DD@ -> @DD / MM@: the compact strip label
+    dayMonth d = case isoParts d of
+      Just (_, m, dd) -> two dd <> " / " <> two m
+      Nothing -> d
+    two n = T.justifyRight 2 '0' (T.pack (show n))
+
+-- | Venue chips under a class window: one per owner filter that has a class
+-- here, and none at all unless at least two do.
+classFilterChips :: Text -> [AreaFilter] -> [SlotSpec] -> Html
+classFilterChips key filters slots
+  | length chips < 2 = mempty
+  | otherwise = elAttr "div" [("class", "sww-class-filters"), ("role", "group"), ("aria-label", "Filter classes by venue")] (htmlConcat chips)
+  where
+    chips =
+      [ elAttr "button"
+          [("type", "button"), ("class", "sww-class-filter"), ("aria-pressed", "false"),
+           ("id", key <> "-filter-" <> T.pack (show n)),
+           ("data-class-filter-chip", T.pack (show n))]
+          (esc (afLabel f))
+      | (n, f) <- zip [0 :: Int ..] filters
+      , any (\s -> classFilterOf filters s == Just n) slots
+      ]
 
 -- | What a class card calls a class whose slot has no description.
 classTitleFallback :: Text
@@ -917,7 +961,7 @@ instance BlockSym PlainBlock where
   muted = id
   linkText lbl _ = PlainBlock lbl
   emailReveal = PlainBlock "(email address \x2014 revealed on the website)"
-  scheduleForm _ classes =
+  scheduleForm _ _ _ classes =
     PlainBlock ("(schedule a class \x2014 " <> T.pack (show (length classes)) <> " slots)")
   upcomingClasses _ title _ _ offers = PlainBlock $
     maybe "Book your next class" id title <> "\n" <> T.intercalate "\n"
@@ -948,15 +992,18 @@ blockToJSON b = case b of
   BMuted inner -> tagged "muted" [("block", blockToJSON inner)]
   BLinkText l h -> tagged "linkText" [("label", JStr (T.unpack l)), ("href", JStr (T.unpack h))]
   BEmailReveal -> tagged "emailReveal" []
-  BScheduleForm mw classes -> tagged "scheduleForm" [("maxWeekly", JNum (fromIntegral mw)), ("slots", JArr (map redeemJSON classes))]
+  BScheduleForm key mw filters classes -> tagged "scheduleForm"
+    ([("key", JStr (T.unpack key)), ("maxWeekly", JNum (fromIntegral mw)), ("slots", JArr (map redeemJSON classes))]
+      <> filtersJSON filters)
   BUpcomingClasses key title intro filters offers -> tagged "upcomingClasses"
     ([("key", JStr (T.unpack key)), ("offers", JArr (map offerJSON offers))]
-      <> (if null filters then [] else [("filters", JArr [JObj [("label", JStr (T.unpack (afLabel f))), ("area", JStr (T.unpack (afArea f)))] | f <- filters])])
+      <> filtersJSON filters
       <> maybe [] (\t -> [("title", JStr (T.unpack t))]) title
       <> maybe [] (\t -> [("intro", JStr (T.unpack t))]) intro)
   BRuleLine -> tagged "ruleLine" []
   where
     tagged k extra = JObj (("b", JStr k) : extra)
+    filtersJSON filters = if null filters then [] else [("filters", JArr [JObj [("label", JStr (T.unpack (afLabel f))), ("area", JStr (T.unpack (afArea f)))] | f <- filters])]
     offerJSON o = JObj ([("slot", slotJSON (coSlot o)), ("options", JArr (map optionJSON (coOptions o)))]
       <> compassJSON (coCompass o))
     -- a redemption class is its slot object plus, when known, a compass key
@@ -1010,13 +1057,10 @@ blockFromJSON v = do
       let mw = case v .:? "maxWeekly" of
             Just (JNum n) -> round n
             _ -> 0
-      BScheduleForm mw <$> mapM (\sv -> RedeemSlot <$> slotOf sv <*> compassOf sv) arr
+      BScheduleForm <$> txt "key" <*> pure mw <*> filtersOf <*> mapM (\sv -> RedeemSlot <$> slotOf sv <*> compassOf sv) arr
     "upcomingClasses" -> do
       arr <- jarr' =<< v .: "offers"
-      filters <- case v .:? "filters" of
-        Just (JArr fs) -> mapM (\f -> AreaFilter <$> (T.pack <$> (jstr =<< f .: "label")) <*> (T.pack <$> (jstr =<< f .: "area"))) fs
-        _ -> Right []
-      BUpcomingClasses <$> txt "key" <*> pure (optTxt v "title") <*> pure (optTxt v "intro") <*> pure filters <*> mapM offerOf arr
+      BUpcomingClasses <$> txt "key" <*> pure (optTxt v "title") <*> pure (optTxt v "intro") <*> filtersOf <*> mapM offerOf arr
     "ruleLine" -> Right BRuleLine
     other -> Left ("unknown block kind: " ++ other)
   where
@@ -1024,6 +1068,9 @@ blockFromJSON v = do
     optTxt o k = case o .:? k of
       Just (JStr s) -> Just (T.pack s)
       _ -> Nothing
+    filtersOf = case v .:? "filters" of
+      Just (JArr fs) -> mapM (\f -> AreaFilter <$> (T.pack <$> (jstr =<< f .: "label")) <*> (T.pack <$> (jstr =<< f .: "area"))) fs
+      _ -> Right []
     offerOf o = ClassOffer <$> (slotOf =<< o .: "slot") <*> (mapM optionOf =<< (jarr' =<< o .: "options")) <*> compassOf o
     compassOf o = case o .:? "compass" of
       Nothing -> Right Nothing
