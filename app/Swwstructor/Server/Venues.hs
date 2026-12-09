@@ -22,6 +22,7 @@ module Swwstructor.Server.Venues
   , deleteVenue
   , venueForArea
   , venueLocation
+  , notificationHost
   ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
@@ -33,6 +34,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import StickyWM (JSON (JArr, JBool, JObj, JStr), decode, encode, jstr, (.:), (.:?))
+import Swwstructor.Server.ReservationEmail (Mailbox, mailboxText, parseMailbox)
 import Swwstructor.Block (Compass, compassFromName, compassName)
 import System.Directory (doesFileExist, renameFile)
 import System.IO (hPutStrLn, stderr)
@@ -49,6 +51,7 @@ data Venue = Venue
   , vnNotes :: !Text
   , vnActive :: !Bool
   -- ^ only active venues are considered for address announcements
+  , vnRecipients :: ![Mailbox]
   , vnCompass :: !(Maybe Compass)
   -- ^ where it sits in town, shown on class cards (optional)
   }
@@ -107,6 +110,15 @@ venueForArea vs area = case [v | v <- vs, vnActive v, T.strip (vnArea v) == T.st
   [v] -> Just v
   _ -> Nothing
 
+-- Holds carry the full promised location; gift redemptions carry the authored
+-- area. Either representation must identify exactly one active host.
+notificationHost :: [Venue] -> Text -> Maybe Venue
+notificationHost venues location = case [v | v <- venues, vnActive v,
+    not (T.null key), key `elem` [T.strip (vnArea v), venueLocation [v] (vnArea v)]] of
+  [v] -> Just v
+  _ -> Nothing
+  where key = T.strip location
+
 -- | One location policy for cards, booking pages and calendar events.
 -- Ambiguous or absent venues retain the authored area, never a guessed address.
 venueLocation :: [Venue] -> Text -> Text
@@ -159,6 +171,7 @@ venuesToJSON vs =
                 , ("mapUrl", JStr (T.unpack (vnMapUrl v)))
                 , ("notes", JStr (T.unpack (vnNotes v)))
                 , ("active", JBool (vnActive v))
+                , ("reservationRecipients", JArr (map (JStr . T.unpack . mailboxText) (vnRecipients v)))
                 ]
                 <> [("compass", JStr (T.unpack (compassName c))) | Just c <- [vnCompass v]]
               )
@@ -190,7 +203,11 @@ venuesFromJSON v = do
           compass = case vv .:? "compass" of
             Just (JStr s) -> compassFromName (T.pack s)
             _ -> Nothing
-      pure (Venue vid name addr area mapU notes active compass)
+      recipients <- case vv .:? "reservationRecipients" of
+        Nothing -> Right []
+        Just (JArr xs) | length xs <= 20 -> traverse (\x -> jstr x >>= either (Left . T.unpack) Right . parseMailbox . T.pack) xs
+        _ -> Left "venue reservationRecipients must contain at most 20 email addresses"
+      pure (Venue vid name addr area mapU notes active recipients compass)
     txt o k = T.pack <$> (jstr =<< o .: k)
     opt o k = case o .:? k of
       Just (JStr s) -> T.pack s

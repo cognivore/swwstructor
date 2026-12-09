@@ -58,7 +58,7 @@ import Web.Scotty (scotty)
 
 import Swwstructor.Content (siteTitle)
 import Swwstructor.Server.App (AppEnv (..), Stage (Prod, Test), swwApp)
-import Swwstructor.Server.Booking (newBookingStore)
+import Swwstructor.Server.Booking (newBookingStoreWithVenues)
 import Swwstructor.Server.PaymentCodes (newPaymentCodeStore)
 import Swwstructor.Server.Google (googleCredsOf, googleMailCredsOf)
 import Swwstructor.Server.Venues (listVenues, newVenueStore)
@@ -160,9 +160,9 @@ main = do
 
   -- Bookings: the ticket store (codes + preferred names only), and the
   -- side-effect context. Staff addresses are invited to every class event.
-  bookings <- newBookingStore (dataDir </> "bookings.json")
   paymentCodes <- newPaymentCodeStore (dataDir </> "payment-codes.json")
   venues <- newVenueStore (dataDir </> "venues.json")
+  bookings <- newBookingStoreWithVenues (listVenues venues) (dataDir </> "bookings.json")
   insightsStore <- case insights of
     NoInsights -> pure Nothing
     RecordInteractions -> Just <$> newInsightsStore (dataDir </> "insights")

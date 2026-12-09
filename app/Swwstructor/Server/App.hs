@@ -188,7 +188,7 @@ import Swwstructor.Server.Notify
   , siteSlots
   )
 import Swwstructor.Server.Venues
-  ( Venue (Venue, vnName, vnMapUrl, vnCompass)
+  ( Venue (Venue, vnName, vnMapUrl, vnCompass, vnRecipients, vnId)
   , VenueStore
   , deleteVenue
   , listVenues
@@ -2023,9 +2023,10 @@ handleReservationEmailsSave :: AppEnv -> ActionM ()
 handleReservationEmailsSave env = do
   enabled <- (== Just ("yes" :: Text)) <$> formParamMaybe "enabled"
   rawRecipients <- fromMaybe "" <$> formParamMaybe "recipients"
+  venues <- liftIO (listVenues (aeVenues env))
   case parseRecipients rawRecipients of
     Left why -> status status400 >> handleBookings env (Just why)
-    Right [] | enabled -> status status400 >> handleBookings env (Just "Add at least one recipient before enabling reservation notifications.")
+    Right [] | enabled && all (null . vnRecipients) venues -> status status400 >> handleBookings env (Just "Add at least one recipient before enabling reservation notifications.")
     Right recipients -> do
       liftIO (configureReservationEmails (aeBookings env) enabled recipients)
       reservationEmailsRedirect
@@ -2095,13 +2096,17 @@ handleVenueSave env = do
   notes <- fromMaybe "" <$> formParamMaybe "notes"
   active <- formParamMaybe "active" :: ActionM (Maybe Text)
   compass <- (>>= compassFromName) <$> formParamMaybe "compass"
-  if T.null (T.strip name)
-    then handleVenues env (Just "A venue needs at least a name.")
-    else do
+  supplied <- formParamMaybe "reservationRecipients"
+  venues <- liftIO (listVenues (aeVenues env))
+  let previous = concat [vnRecipients v | v <- venues, vnId v == vid]
+  case maybe (Right previous) parseRecipients supplied of
+    Left why -> status status400 >> handleVenues env (Just why)
+    Right _ | T.null (T.strip name) -> handleVenues env (Just "A venue needs at least a name.")
+    Right recipients -> do
       liftIO $
         upsertVenue
           (aeVenues env)
-          (Venue (T.strip vid) (T.strip name) (T.strip addr) (T.strip area) (T.strip mapU) (T.strip notes) (isOn active) compass)
+          (Venue (T.strip vid) (T.strip name) (T.strip addr) (T.strip area) (T.strip mapU) (T.strip notes) (isOn active) recipients compass)
       handleVenues env (Just "Saved.")
   where
     isOn (Just "on") = True

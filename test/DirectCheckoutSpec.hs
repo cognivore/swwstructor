@@ -75,7 +75,7 @@ exercise dir = do
   bookings <- newBookingStore (dir </> "bookings.json")
   payments <- newPaymentCodeStore (dir </> "payment-codes.json")
   venues <- newVenueStore (dir </> "venues.json")
-  upsertVenue venues (Venue "ukiyo" "UKIYO" "8 Slingsby Place, London WC2E 9AB" "Ukiyo, Covent Garden" "" "" True (Just CompassCentral))
+  upsertVenue venues (Venue "ukiyo" "UKIYO" "8 Slingsby Place, London WC2E 9AB" "Ukiyo, Covent Garden" "" "" True [] (Just CompassCentral))
   manager <- newManager defaultManagerSettings
   adminSession <- newIORef 1
   spent <- newIORef M.empty
@@ -415,7 +415,7 @@ exercise dir = do
 
   -- A future content change cannot erase the date/class snapshot of a payment.
   either (fail . T.unpack) pure =<< modifySite site (\s -> s {sitePages = [PageSpec "/classes" "Classes" [UpcomingClasses Nothing Nothing prices [] [], scheduleClass Nothing Nothing 0 [later]]]})
-  upsertVenue venues (Venue "ukiyo" "UKIYO" "A different future address" "Ukiyo, Covent Garden" "" "" True Nothing)
+  upsertVenue venues (Venue "ukiyo" "UKIYO" "A different future address" "Ukiyo, Covent Garden" "" "" True [] Nothing)
   snapshotPage <- get (path "/booking/" ordinaryCode "")
   calendar <- get (path "/booking/" ordinaryCode "/calendar.ics")
   check "removing the class from sale does not erase a paid booking" (status snapshotPage == 200 && "Mochi with tea" `T.isInfixOf` textOf snapshotPage)
@@ -569,7 +569,7 @@ exercise dir = do
   friendInvite <- createInvite "Momo" "friend" "event" (slotIdOf later)
   savedFriendSnapshot <- BS.readFile (dir </> "bookings.json")
   -- Venue details may be completed after a link has already been shared.
-  upsertVenue venues (Venue "ukiyo" "UKIYO" "8 Slingsby Place, London WC2E 9AB" "Ukiyo, Covent Garden" "" "" True Nothing)
+  upsertVenue venues (Venue "ukiyo" "UKIYO" "8 Slingsby Place, London WC2E 9AB" "Ukiyo, Covent Garden" "" "" True [] Nothing)
   (friendPath, friendPage, friendCookie) <- openInvite friendInvite
   check "event invitation names its venue and gives the complete address"
     (all (`T.isInfixOf` textOf friendPage) ["Learn mochi making at UKIYO", "UKIYO, 8 Slingsby Place, London WC2E 9AB"])
@@ -777,7 +777,7 @@ exercise dir = do
 
 parserChecks :: IO ()
 parserChecks = do
-  let prefixedVenue = Venue "ukiyo" "UKIYO" "UKIYO, 8 Slingsby Place, London WC2E 9AB" "Covent Garden" "" "" True Nothing
+  let prefixedVenue = Venue "ukiyo" "UKIYO" "UKIYO, 8 Slingsby Place, London WC2E 9AB" "Covent Garden" "" "" True [] Nothing
   check "an address already starting with its venue name receives no duplicate prefix"
     (venueLocation [prefixedVenue] "Covent Garden" == "UKIYO, 8 Slingsby Place, London WC2E 9AB")
   -- Reduced schema from actual Stripe sandbox responses, with synthetic ids,

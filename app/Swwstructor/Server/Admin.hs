@@ -947,7 +947,7 @@ bookingsPage tickets occupied discount slots venues draft bundle emails csrf fl 
       , elAttr "form" [("method", "post"), ("action", "/admin/reservation-emails/save")] $
           csrfField
           <> el "label" (voidElAttr "input" ([("type", "checkbox"), ("name", "enabled"), ("value", "yes")] <> [("checked", "checked") | emailsEnabled emails]) <> esc " Email people when a class is reserved")
-          <> txtArea "recipients" "Recipients — one email address per line, or separated by commas (maximum 20)" (T.intercalate "\n" (map mailboxText (emailsRecipients emails)))
+          <> txtArea "recipients" "Staff for every venue — one email address per line, or separated by commas (maximum 20)" (T.intercalate "\n" (map mailboxText (emailsRecipients emails)))
           <> el "p" (esc "Changes apply to future reservations. Emails already queued keep their original recipients. Saving does not email past bookings.")
           <> elAttr "button" [("type", "submit"), ("class", "primary")] (esc "Save notification settings")
       , el "h3" (esc "Test the notification")
@@ -1116,6 +1116,7 @@ venuesPage noun venues areas fl =
                )
             <> ipt "text" "address" "Street address" (vnAddress v)
             <> ipt "text" "mapUrl" "Map link (optional)" (vnMapUrl v)
+            <> txtArea "reservationRecipients" "Reservation emails for this venue only (one address per line)" (T.intercalate "\n" (map mailboxText (vnRecipients v)))
             <> compassField (maybe "" compassName (vnCompass v))
             <> txtArea "notes" "Notes (access, equipment, contact\x2026)" (vnNotes v)
             <> chk "active" "Active (considered for announcements)" (vnActive v)
@@ -1135,6 +1136,7 @@ venuesPage noun venues areas fl =
                     )
                  <> ipt "text" "address" "Street address" ""
                  <> ipt "text" "mapUrl" "Map link (optional)" ""
+                 <> txtArea "reservationRecipients" "Reservation emails for this venue only (one address per line)" ""
                  <> compassField ""
                  <> txtArea "notes" "Notes (access, equipment, contact\x2026)" ""
                  <> chk "active" "Active (considered for announcements)" True

@@ -9,7 +9,7 @@ import Network.HTTP.Client (defaultManagerSettings, newManager)
 import Swwstructor.Content (SlotSpec (..))
 import Swwstructor.Server.Booking (Cancellation (Attending), Ticket (..), newBookingStore)
 import Swwstructor.Server.Notify (BookingCtx (..), CalendarTicket (..), CalendarStatus (..), bookingIcs)
-import Swwstructor.Server.Venues (Venue (..), venueLocation)
+import Swwstructor.Server.Venues (Venue (..), notificationHost, venueLocation)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.IO (hClose, openTempFile)
 
@@ -22,7 +22,7 @@ main = do
   removeFile path
   store <- newBookingStore path
   let area = "Ukiyo, Covent Garden"
-      venue = Venue "ukiyo" "UKIYO" "8 Slingsby Place, London WC2E 9AB" area "" "" True Nothing
+      venue = Venue "ukiyo" "UKIYO" "8 Slingsby Place, London WC2E 9AB" area "" "" True [] Nothing
       slot = SlotSpec "2027-01-13" "19:30" "21:30" area 8 0 "Mochi class"
       ticket = Ticket "ABCD-2345" "Group Single" "pi_fixture" "2026-10-29T12:00:00Z" "1" Nothing [] Attending
       ctx = BookingCtx manager store True (pure Nothing) (pure Nothing) [] "Okashi School" "https://okashi-school.com" "Europe/London" "+00:00" (pure [slot]) (pure [venue]) "kitchen"
@@ -40,4 +40,9 @@ main = do
   check "inactive venues are not selected" (venueLocation [venue {vnActive = False}] area == area)
   check "ambiguous venues never select an arbitrary address" (venueLocation [venue, venue {vnId = "other", vnAddress = "Elsewhere"}] area == area)
   check "pending and confirmed ICS differ only by the title prefix" ("SUMMARY:[PAYMENT PENDING] " `T.isInfixOf` pending && T.replace "[PAYMENT PENDING] " "" pending == ics [venue])
+  check "neither an unknown area nor a partial address selects a mail recipient"
+    (all ((== Nothing) . notificationHost [venue]) ["", "UKIYO", "Slingsby Place", "Unknown"])
+  check "inactive and ambiguous locations cannot select a mail recipient"
+    (notificationHost [venue {vnActive = False}] location == Nothing &&
+     notificationHost [venue, venue {vnId = "other"}] location == Nothing)
   putStrLn "Booking location checks passed."

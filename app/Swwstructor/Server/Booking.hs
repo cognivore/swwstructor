@@ -25,6 +25,7 @@ module Swwstructor.Server.Booking
   , RedeemError (..)
   , BookingStore
   , newBookingStore
+  , newBookingStoreWithVenues
   , listTickets
   , newTicketCode
   , isTicketCode
@@ -85,7 +86,7 @@ import Control.Exception (IOException, throwIO, try)
 import Crypto.Random (getRandomBytes)
 import qualified Data.ByteString as BS
 import Data.Char (isAscii, isAlphaNum, isControl)
-import Data.List (sortOn)
+import Data.List (nub, sortOn)
 import Data.Either (isRight)
 import Data.Maybe (mapMaybe)
 import Data.Map.Strict (Map)
@@ -103,6 +104,7 @@ import Numeric (showHex)
 import Swwstructor.Block (mondayOf)
 import Swwstructor.Content (SlotSpec (..), slotIdOf)
 import Swwstructor.Money (Price (..), Cents (..), currencyCode, currencyOfCode)
+import Swwstructor.Server.Venues (Venue (..), notificationHost)
 import Swwstructor.Server.ReservationEmail
 import Swwstructor.Server.Invitation
 import StickyWM (JSON (JArr, JNull, JObj, JStr, JNum), decode, encode, jstr, (.:), (.:?))
@@ -115,6 +117,7 @@ data Redemption = Redemption
   -- ^ the name the student asked to be called — nothing more
   , redCreatedAt :: !Text
   -- ^ ISO-8601 UTC
+  , redVenueId :: !(Maybe Text)
   , redEventId :: !(Maybe Text)
   -- ^ the staff calendar event id, once created (retried by the loop while
   -- 'Nothing')
@@ -231,6 +234,7 @@ data RedeemError
 
 data BookingStore = BookingStore
   { bsVar :: !(MVar BookingData)
+  , bsVenues :: IO [Venue]
   , bsFile :: !FilePath
   }
 
@@ -318,7 +322,10 @@ data BookingData = BookingData !Discount ![Ticket] !ReservationEmails ![Checkout
 -- file prevents startup: neither paid tickets nor the email outbox may be
 -- replaced by an empty store after a read/parse failure.
 newBookingStore :: FilePath -> IO BookingStore
-newBookingStore path = do
+newBookingStore = newBookingStoreWithVenues (pure [])
+
+newBookingStoreWithVenues :: IO [Venue] -> FilePath -> IO BookingStore
+newBookingStoreWithVenues readVenues path = do
   exists <- doesFileExist path
   tickets <-
     if not exists
@@ -333,7 +340,7 @@ newBookingStore path = do
               Right state -> pure state
               Left err -> fail ("Cannot load booking store " <> path <> ": " <> err <> "; refusing to overwrite it.")
   var <- newMVar tickets
-  pure (BookingStore var path)
+  pure (BookingStore var readVenues path)
 
 listTickets :: BookingStore -> IO [Ticket]
 listTickets store = do BookingData _ ts _ _ _ <- readMVar (bsVar store); pure ts
@@ -634,6 +641,7 @@ attachCheckoutSession store code sessionId redirectUrl = modifyData store $ \old
 -- or authenticated API read, never from customer-supplied form fields.
 confirmCheckoutHold :: BookingStore -> Text -> Text -> Price -> IO (Either HoldError (Ticket, Bool))
 confirmCheckoutHold store code paymentRef paidPrice = do
+  venues <- bsVenues store
   now <- iso8601Now
   modifyData store $ \old@(BookingData policy ts emails holds invitations) ->
     let reject err = (old, Left err)
@@ -650,9 +658,9 @@ confirmCheckoutHold store code paymentRef paidPrice = do
                    _ -> reject HoldConflict
              _ | any (\t -> tkCode t == code || tkPaymentRef t == paymentRef) ts -> reject HoldConflict
              _ ->
-               let redemption = fmap (\slot -> Redemption (slotIdOf slot) "" now Nothing) (checkoutSlot h)
+               let redemption = fmap (\slot -> Redemption (slotIdOf slot) "" now (vnId <$> notificationHost venues (slotArea slot)) Nothing) (checkoutSlot h)
                    ticket = Ticket code (chProduct h) paymentRef now (chSeats h) redemption [] Attending
-                   messages = [bookingDelivery now ticket red slot recipient | emailsEnabled emails, recipient <- emailsRecipients emails, Just red <- [redemption], Just slot <- [checkoutSlot h]]
+                   messages = [bookingDelivery now ticket red slot recipient | Just red <- [redemption], Just slot <- [checkoutSlot h], recipient <- reservationRecipients emails venues (redVenueId red)]
                    emails' = emails {emailsDeliveries = emailsDeliveries emails <> messages}
                    h' = h {chState = HoldConfirmed paymentRef}
                 in (BookingData policy (ts <> [ticket]) emails' (replaceHold h' holds) invitations, Right (ticket, True))
@@ -779,6 +787,7 @@ issuePurchased store paymentRef code terms = do
 -- the week already teaches @maxWeekly@ sessions (0 = no cap).
 redeemTicket :: BookingStore -> [SlotSpec] -> Int -> Text -> Text -> Text -> IO (Either RedeemError Ticket)
 redeemTicket store slots maxWeekly code name slotId = do
+  venues <- bsVenues store
   now <- iso8601Now
   modifyData store $ \(BookingData policy ts emails holds invitations) ->
     let norm = T.toUpper (T.filter (/= '-') (T.strip code))
@@ -807,11 +816,11 @@ redeemTicket store slots maxWeekly code name slotId = do
                           | need > free -> unchanged (Left SlotFull)
                           | opensSession && weekAtCap -> unchanged (Left WeekFull)
                           | otherwise ->
-                              let red = Redemption slotId (T.strip name) now Nothing
+                              let red = Redemption slotId (T.strip name) now (vnId <$> notificationHost venues (slotArea s)) Nothing
                                   t' = t {tkRedemption = Just red}
                                   messages =
                                     [ bookingDelivery now t' red s recipient
-                                    | emailsEnabled emails, recipient <- emailsRecipients emails ]
+                                    | recipient <- reservationRecipients emails venues (redVenueId red) ]
                                   emails' = emails {emailsDeliveries = emailsDeliveries emails <> messages}
                                in (BookingData policy (replaceTicket t' ts) emails' holds invitations, Right t')
 
@@ -964,6 +973,19 @@ modifyEmails store f = do
 configureReservationEmails :: BookingStore -> Bool -> [Mailbox] -> IO ()
 configureReservationEmails store enabled recipients = modifyEmails store $ \s -> (s {emailsEnabled = enabled, emailsRecipients = recipients}, ())
 
+-- An address on a venue record is scoped even if it also appears in the
+-- staff list. Inactive hosts and ambiguous IDs have no venue recipients.
+reservationRecipients :: ReservationEmails -> [Venue] -> Maybe Text -> [Mailbox]
+reservationRecipients emails venues host
+  | not (emailsEnabled emails) = []
+  | otherwise = nub (staff <> scoped)
+  where
+    venueAddresses = map (T.toCaseFold . mailboxText) (concatMap vnRecipients venues)
+    staff = [m | m <- emailsRecipients emails, T.toCaseFold (mailboxText m) `notElem` venueAddresses]
+    scoped = case [v | v <- venues, vnActive v, Just (vnId v) == host] of
+      [v] -> vnRecipients v
+      _ -> []
+
 bookingDelivery :: Text -> Ticket -> Redemption -> SlotSpec -> Mailbox -> Delivery
 bookingDelivery now ticket red slot recipient =
   let d = reservationDelivery False (tkCode ticket <> ":" <> mailboxText recipient) now (tkCode ticket) (tkProduct ticket) (tkSeats ticket) slot recipient
@@ -974,17 +996,26 @@ bookingDelivery now ticket red slot recipient =
 -- Existing jobs, including failures/uncertain sends, are never duplicated.
 queueMissingReservationEmails :: BookingStore -> [SlotSpec] -> Text -> IO (Either Text Int)
 queueMissingReservationEmails store slots code = do
+  venues <- bsVenues store
   now <- iso8601Now
   modifyData store $ \old@(BookingData policy tickets emails holds invitations) ->
     let reject why = (old, Left why)
-     in if not (emailsEnabled emails) || null (emailsRecipients emails)
+     in if not (emailsEnabled emails)
           then reject "Enable reservation notifications and save recipients first. No email was queued."
           else case [t | t <- tickets, tkCode t == code] of
             [t] | tkCancellation t /= Attending -> reject "This class was cancelled. No reservation notification was queued."
             [t] | Just red <- tkRedemption t -> case [s | s <- slots, slotIdOf s == redSlotId red] of
               s : _ ->
                 let existing = map deliveryId (emailsDeliveries emails)
-                    missing = [d | recipient <- emailsRecipients emails, let d = bookingDelivery now t red s recipient, deliveryId d `notElem` existing]
+                    -- A date may since have moved. Require the original host and
+                    -- current slot to agree before sharing a recovery email.
+                    originalHost = case redVenueId red of
+                      Just ident -> Just ident
+                      Nothing -> case [slot | h <- holds, chCode h == code, Just slot <- [checkoutSlot h]] of
+                        [slot] -> vnId <$> notificationHost venues (slotArea slot)
+                        _ -> Nothing
+                    host = originalHost >>= \ident -> if (vnId <$> notificationHost venues (slotArea s)) == Just ident then Just ident else Nothing
+                    missing = [d | recipient <- reservationRecipients emails venues host, let d = bookingDelivery now t red s recipient, deliveryId d `notElem` existing]
                  in (BookingData policy tickets emails {emailsDeliveries = emailsDeliveries emails <> missing} holds invitations, Right (length missing))
               [] -> reject "The reserved class is no longer defined. Restore it before sending a notification."
             _ -> reject "No redeemed ticket matches that code. No email was queued."
@@ -1040,6 +1071,7 @@ ticketToJSON t =
                 [ ("slotId", JStr (T.unpack (redSlotId r)))
                 , ("name", JStr (T.unpack (redName r)))
                 , ("createdAt", JStr (T.unpack (redCreatedAt r)))
+                , ("venueId", maybe JNull (JStr . T.unpack) (redVenueId r))
                 , ("eventId", maybe JNull (JStr . T.unpack) (redEventId r))
                 ]
             )
@@ -1104,7 +1136,11 @@ ticketFromJSON v = do
       let ev = case rv .:? "eventId" of
             Just (JStr s) -> Just (T.pack s)
             _ -> Nothing
-      pure (Just (Redemption slotId name rc ev))
+      venueId <- case rv .:? "venueId" of
+        Nothing -> Right Nothing
+        Just JNull -> Right Nothing
+        Just ident -> Just . T.pack <$> jstr ident
+      pure (Just (Redemption slotId name rc venueId ev))
   cancellation <- maybe (Right Attending) parseCancellation (v .:? "cancellation")
   if cancellation /= Attending && red == Nothing then Left "A cancelled ticket must retain its original reservation" else Right ()
   pure

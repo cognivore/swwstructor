@@ -21,7 +21,8 @@ import Swwstructor.Server.Booking
 import Swwstructor.Server.DirectBooking (DirectBooking (..), resumeCheckout)
 import Swwstructor.Server.DirectStripe (DirectStripe (..), DirectRequest (..), directFormParams)
 import qualified Swwstructor.Server.Invitation as Inv
-import Swwstructor.Server.ReservationEmail (emailsDeliveries, parseMailbox)
+import Swwstructor.Server.ReservationEmail (deliveryId, deliveryTo, emailsDeliveries, parseMailbox)
+import Swwstructor.Server.Venues (Venue (..), venueLocation)
 import System.Directory (createDirectory, getTemporaryDirectory, removeFile, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
@@ -89,6 +90,39 @@ main = bracket fixture removePathForcibly $ \dir -> do
   restored <- lookupCheckoutHold reloaded "AAAA-2222"
   check "confirmed promise survives restart with price and class snapshot" (maybe False (\x -> checkoutSlot x == Just one && chPrice x == p && chState x == HoldConfirmed "pi_booking") restored)
   check "paid gift and dated tickets both survive restart" . ((== 2) . length) =<< listTickets reloaded
+
+  -- Exercise both representations of the host: the location saved in a paid
+  -- checkout and the area of a class selected when redeeming a gift.
+  staff <- either (fail . T.unpack) pure (parseMailbox "school@example.com")
+  eastMail <- either (fail . T.unpack) pure (parseMailbox "east@example.com")
+  let west = Venue "west" "West Kitchen" "1 West Street" "Central" "" "" True [recipient] Nothing
+      east = Venue "east" "East Kitchen" "2 East Street" "East" "" "" True [eastMail] Nothing
+      venues = [west, east]
+      westSlot = one {slotArea = venueLocation venues "Central"}
+      eastSlot = one {slotArea = "East", slotDate = "2030-01-08"}
+      routedStore = newBookingStoreWithVenues (pure venues) (dir </> "routed.json")
+      recipientsFor st code = do
+        jobs <- emailsDeliveries <$> readReservationEmails st
+        pure [deliveryTo d | d <- jobs, (code <> ":") `T.isPrefixOf` deliveryId d]
+  routed <- routedStore
+  configureReservationEmails routed True [staff, recipient]
+  _ <- start routed [westSlot] 0 "AAAA-4444" westSlot "1" p >>= right
+  _ <- confirmCheckoutHold routed "AAAA-4444" "pi_west" p >>= right
+  check "direct bookings email only staff and the promised host" . (== [staff,recipient]) =<< recipientsFor routed "AAAA-4444"
+  _ <- issueTicket routed "pi_east" "BBBB-4444" "Gift" "1"
+  _ <- redeemTicket routed [eastSlot] 0 "BBBB-4444" "Guest" (slotIdOf eastSlot) >>= either (fail . show) pure
+  check "gift redemptions exclude another venue even if also listed as staff" . (== [staff,eastMail]) =<< recipientsFor routed "BBBB-4444"
+  configureReservationEmails routed False [staff]
+  let missedSlot = eastSlot {slotDate = "2030-01-09"}
+  _ <- issueTicket routed "pi_missed" "CCCC-4444" "Gift" "1"
+  _ <- redeemTicket routed [missedSlot] 0 "CCCC-4444" "" (slotIdOf missedSlot) >>= either (fail . show) pure
+  restoredRoutes <- routedStore
+  configureReservationEmails restoredRoutes True [staff]
+  _ <- queueMissingReservationEmails restoredRoutes [missedSlot {slotArea = "Central"}] "CCCC-4444"
+  check "recovery after reassignment discloses to neither venue" . (== [staff]) =<< recipientsFor restoredRoutes "CCCC-4444"
+  _ <- queueMissingReservationEmails restoredRoutes [missedSlot] "CCCC-4444"
+  _ <- queueMissingReservationEmails restoredRoutes [missedSlot] "CCCC-4444"
+  check "recovery after restart queues the original host once" . (== [staff,eastMail]) =<< recipientsFor restoredRoutes "CCCC-4444"
 
   -- A human-copy change cannot alter the idempotent request of an attempt
   -- already sent to Stripe. Capture the real resume interpreter's full form.
