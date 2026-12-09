@@ -151,10 +151,11 @@ printable c =
       , (0x1e00, 0x1fff), (0x2010, 0x205e), (0x20a0, 0x20bf), (0x3000, 0x30ff)
       , (0x4e00, 0x9fff), (0xff01, 0xff9f) ]
 
--- | Each text slot is designed to hold 36 units at its template size; a unit
--- is an average lower-case letter of the serif print face.
+-- | Each text slot is designed to hold 33 units at its template size; a unit
+-- is an average lower-case letter of the serif print face, about 0.46 em
+-- (measured on Cormorant Garamond SemiBold in the browser and in the PDF).
 slotBudget :: Double
-slotBudget = 36
+slotBudget = 33
 
 -- | Approximate printed width in units. The page's preview script mirrors
 -- this table so the preview shrinks a long line the way the PDF will.
@@ -230,7 +231,7 @@ previewScript =
   \else if(/[0-9]/.test(ch))u+=1.2;else u+=1;}return u;}\
   \function show(i){var t=document.querySelector('.sww-voucher [data-slot=\"'+i.name+'\"]');if(!t)return;\
   \var v=i.value.replace(/\\s+/g,' ').trim(),u=units(v);t.textContent=v;\
-  \if(u>36)t.setAttribute('font-size',(36/u).toFixed(2)+'em');else t.removeAttribute('font-size');}\
+  \if(u>33)t.setAttribute('font-size',(33/u).toFixed(2)+'em');else t.removeAttribute('font-size');}\
   \f.addEventListener('input',function(e){show(e.target);});\
   \addEventListener('pageshow',function(){f.querySelectorAll('input').forEach(show);});\
   \f.querySelectorAll('input').forEach(show);})();"

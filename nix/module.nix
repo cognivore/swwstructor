@@ -186,7 +186,7 @@ let
             a PDF of the template's printed size; Stripe's receipt links to
             the same page. The root <svg> declares width and height in
             millimetres, and its text holds {{for}}, {{from}}, {{note}} and
-            {{code}}, each line designed to hold 36 average letters. Nothing
+            {{code}}, each line designed to hold 33 average letters. Nothing
             the buyer types is stored. null = a paid gift lands on its plain
             ticket page.
           '';

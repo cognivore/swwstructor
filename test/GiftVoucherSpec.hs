@@ -46,12 +46,12 @@ main = do
   case voucherWords long "" "" of
     Left problem -> die ("A line one and a half times the slot was refused: " <> show problem)
     Right written -> check "A long line shrinks to fit its slot"
-      ("<tspan data-slot=\"for\" font-size=\"0.67em\">" `T.isInfixOf` fillVoucher parsed "K7Q2-M4XW" written)
-  check "A slot holds 36 average letters" (lineUnits (T.replicate 36 "a") == slotBudget)
+      ("<tspan data-slot=\"for\" font-size=\"0.61em\">" `T.isInfixOf` fillVoucher parsed "K7Q2-M4XW" written)
+  check "A slot holds 33 average letters" (lineUnits (T.replicate 33 "a") == slotBudget)
   check "Capitals and Japanese count wider than lower case"
     (lineUnits "ANNA" > lineUnits "anna" && lineUnits "山田" > lineUnits "ab")
   check "A line too long even at half size is refused, naming the field"
-    (voucherWords "" (T.replicate 73 "a") "" == Left (TooLong "From"))
+    (voucherWords "" (T.replicate 67 "a") "" == Left (TooLong "From"))
   check "Emoji are refused rather than printed as empty boxes"
     (voucherWords "" "" "Happy birthday \x1F382" == Left (Unprintable "Message" '\x1F382'))
   check "Control and invisible characters are refused"

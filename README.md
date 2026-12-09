@@ -160,7 +160,7 @@ the buyer write *For*, *From* and a message, and returns a PDF of the
 template's printed size. What the buyer writes is never stored. The template's
 root `<svg>` declares its width and height in millimetres and its text holds
 `{{for}}`, `{{from}}`, `{{note}}` and `{{code}}`; each line is designed to
-hold 36 average letters and shrinks to fit up to twice that. Content-defined
+hold 33 average letters and shrinks to fit up to twice that. Content-defined
 products keep the plain payment flow above. A gift checkout is saved as a
 transferable hold without an invitation, which earlier engines refuse to load:
 once one exists, roll back only to a build that understands it.
