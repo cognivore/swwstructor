@@ -24,6 +24,7 @@ module Swwstructor.Block
   , BuyTarget (..)
   , SlotSpec (..)
   , ClassOffer (..)
+  , RedeemSlot (..)
   , AreaFilter (..)
   , Compass (..)
   , compassName
@@ -121,6 +122,16 @@ data ClassOffer = ClassOffer
   , coOptions :: ![ClassTicketOption]
   , coCompass :: !(Maybe Compass)
   -- ^ where the class's venue sits in town, when the venue book says
+  }
+  deriving (Eq, Show)
+
+-- | A class on the ticket-redemption form: the slot as the server resolved
+-- it (live count, area spelled out as the venue's name and address) and the
+-- compass point of its venue when the venue book records one. A display
+-- snapshot: redemption rechecks the slot against the live schedule.
+data RedeemSlot = RedeemSlot
+  { rsSlot :: !SlotSpec
+  , rsCompass :: !(Maybe Compass)
   }
   deriving (Eq, Show)
 
@@ -362,12 +373,13 @@ class BlockSym repr where
   emailReveal :: repr
 
   -- | The ticket-redemption form: one card per bookable class (live
-  -- \"spots free\"; full or week-capped classes disappear), then ticket code
-  -- + preferred name — nothing personal — POSTing to @\/schedule@. Plain
-  -- HTML — no client JS, so it survives the relayout stage swap by
-  -- construction (form-post-and-navigate, like 'buyButton'). The 'Int' is
-  -- the per-week session cap (0 = none).
-  scheduleForm :: Int -> [SlotSpec] -> repr
+  -- \"spots free\"; full or week-capped classes disappear) showing where it
+  -- is, its title and its address, then ticket code + preferred name —
+  -- nothing personal — POSTing to @\/schedule@. Plain HTML — no client JS,
+  -- so it survives the relayout stage swap by construction
+  -- (form-post-and-navigate, like 'buyButton'). The 'Int' is the per-week
+  -- session cap (0 = none).
+  scheduleForm :: Int -> [RedeemSlot] -> repr
 
   -- | Compact dated checkout. The key namespaces accessible date controls.
   upcomingClasses :: Text -> Maybe Text -> Maybe Text -> [AreaFilter] -> [ClassOffer] -> repr
@@ -399,7 +411,7 @@ data Block
   | BMuted !Block
   | BLinkText !Text !Text
   | BEmailReveal
-  | BScheduleForm !Int ![SlotSpec]
+  | BScheduleForm !Int ![RedeemSlot]
   | BUpcomingClasses !Text !(Maybe Text) !(Maybe Text) ![AreaFilter] ![ClassOffer]
   | BRuleLine
   deriving (Eq, Show)
@@ -519,7 +531,7 @@ instance BlockSym HtmlBlock where
           <> elAttr "noscript" [] (esc "Please enable JavaScript to see the address (spam protection).")
       )
         <> rawHtml powClientJs
-  scheduleForm maxWeekly slots =
+  scheduleForm maxWeekly classes =
     HtmlBlock $
       elAttr "form" [("class", "sww-sched"), ("id", "redeem"), ("method", "post"), ("action", "/schedule")] $
         cards
@@ -535,11 +547,14 @@ instance BlockSym HtmlBlock where
         elAttr "label" [("class", "sww-schedfield")] (elAttr "span" [] (esc lbl) <> voidElAttr "input" attrs)
       -- Only bookable classes get a card, in date order; full (or
       -- week-capped) ones are simply absent.
-      offered = sortOn (\s -> (slotDate s, slotStart s)) (filter (slotVisible maxWeekly slots) slots)
+      slots = map rsSlot classes
+      offered = sortOn (\c -> (slotDate (rsSlot c), slotStart (rsSlot c))) (filter (slotVisible maxWeekly slots . rsSlot) classes)
       cards
         | null offered = mempty
         | otherwise = elAttr "div" [("class", "sww-slots")] (htmlConcat (map slotCard offered))
-      slotCard s =
+      -- The head mirrors a class card: the date at left, the venue's
+      -- compass point top right; then the class title and its address.
+      slotCard (RedeemSlot s compass) =
         let left = slotsLeft s
             freeLabel
               | left == 1 = "1 spot free"
@@ -548,11 +563,16 @@ instance BlockSym HtmlBlock where
             descLines = filter (not . T.null) (map T.strip (T.lines (slotDescription s)))
          in elAttr "label" [("class", "sww-slotcard")] $
               voidElAttr "input" [("type", "radio"), ("name", "slot"), ("value", slotIdOf s), ("required", "required")]
-                <> elAttr "span" [("class", "sww-slotcard-dow")] (esc dow)
-                <> elAttr "span" [("class", "sww-slotcard-day")] (esc dayNum)
-                <> elAttr "span" [("class", "sww-slotcard-month")] (esc monthYear)
+                <> elAttr "span" [("class", "sww-slotcard-head")] (
+                  elAttr "span" [("class", "sww-slotcard-when")] (
+                    elAttr "span" [("class", "sww-slotcard-dow")] (esc dow)
+                      <> elAttr "span" [("class", "sww-slotcard-day")] (esc dayNum)
+                      <> elAttr "span" [("class", "sww-slotcard-month")] (esc monthYear)
+                  )
+                    <> maybe mempty compassMark compass
+                )
                 <> elAttr "span" [("class", "sww-slotcard-time")] (esc (slotStart s <> " \x2013 " <> slotEnd s))
-                <> htmlConcat [elAttr "span" [("class", "sww-slotcard-desc")] (mdInline l) | l <- descLines]
+                <> htmlConcat [elAttr "span" [("class", "sww-slotcard-desc")] (mdInline l) | l <- if null descLines then [classTitleFallback] else descLines]
                 <> (if T.null (slotArea s) then mempty else elAttr "span" [("class", "sww-slotcard-area")] (esc (slotArea s)))
                 <> elAttr "em" [("class", "sww-slotcard-free")] (esc freeLabel)
   upcomingClasses key title intro filters offers = HtmlBlock $
@@ -626,7 +646,7 @@ instance BlockSym HtmlBlock where
                 )
                   <> maybe mempty compassMark (coCompass offer)
               )
-                <> elAttr "div" [("class", "sww-class-description")] (mdInline (if T.null (slotDescription s) then "Japanese pastry workshop" else slotDescription s))
+                <> elAttr "div" [("class", "sww-class-description")] (mdInline (if T.null (slotDescription s) then classTitleFallback else slotDescription s))
                 <> elAttr "p" [("class", "sww-class-venue")] (esc (slotArea s))
                 <> elAttr "form" [("class", "sww-class-book"), ("method", "post"), ("action", "/book"), ("data-book-date", label)] (
                   voidElAttr "input" [("type", "hidden"), ("name", "slot"), ("value", slotIdOf s)]
@@ -660,12 +680,18 @@ instance BlockSym HtmlBlock where
             )
   ruleLine = HtmlBlock $ elAttr "hr" [("class", "sww-rule")] mempty
 
+-- | What a class card calls a class whose slot has no description.
+classTitleFallback :: Text
+classTitleFallback = "Japanese pastry workshop"
+
 -- | A class card's compass: a needle pointing the venue's way (a bullseye
 -- for the centre) over its lowercase name. The drawing is decoration; the
--- label is the text, read as \"Location: east\".
+-- label is the text, read as \"Location: east\". Phrasing content only (a
+-- @span@, styled as a flex column), so it may sit inside the redemption
+-- form's @label@ cards as well as the booking cards.
 compassMark :: Compass -> Html
 compassMark c =
-  elAttr "div" [("class", "sww-class-compass")] $
+  elAttr "span" [("class", "sww-class-compass")] $
     elAttr "svg" [("viewBox", "0 0 32 32"), ("aria-hidden", "true"), ("focusable", "false")] (
       shape "circle" [("class", "sww-compass-ring"), ("cx", "16"), ("cy", "16"), ("r", "14.5")]
         <> shape "path" [("class", "sww-compass-ticks"), ("d", "M30.5 16h-3M16 30.5v-3M1.5 16h3")]
@@ -891,8 +917,8 @@ instance BlockSym PlainBlock where
   muted = id
   linkText lbl _ = PlainBlock lbl
   emailReveal = PlainBlock "(email address \x2014 revealed on the website)"
-  scheduleForm _ slots =
-    PlainBlock ("(schedule a class \x2014 " <> T.pack (show (length slots)) <> " slots)")
+  scheduleForm _ classes =
+    PlainBlock ("(schedule a class \x2014 " <> T.pack (show (length classes)) <> " slots)")
   upcomingClasses _ title _ _ offers = PlainBlock $
     maybe "Book your next class" id title <> "\n" <> T.intercalate "\n"
       [fmtSlotDay (slotDate (coSlot offer)) <> ": " <> T.intercalate ", " [formatPrice (ctoPrice o) | o <- coOptions offer] | offer <- offers]
@@ -922,7 +948,7 @@ blockToJSON b = case b of
   BMuted inner -> tagged "muted" [("block", blockToJSON inner)]
   BLinkText l h -> tagged "linkText" [("label", JStr (T.unpack l)), ("href", JStr (T.unpack h))]
   BEmailReveal -> tagged "emailReveal" []
-  BScheduleForm mw slots -> tagged "scheduleForm" [("maxWeekly", JNum (fromIntegral mw)), ("slots", JArr (map slotJSON slots))]
+  BScheduleForm mw classes -> tagged "scheduleForm" [("maxWeekly", JNum (fromIntegral mw)), ("slots", JArr (map redeemJSON classes))]
   BUpcomingClasses key title intro filters offers -> tagged "upcomingClasses"
     ([("key", JStr (T.unpack key)), ("offers", JArr (map offerJSON offers))]
       <> (if null filters then [] else [("filters", JArr [JObj [("label", JStr (T.unpack (afLabel f))), ("area", JStr (T.unpack (afArea f)))] | f <- filters])])
@@ -932,20 +958,23 @@ blockToJSON b = case b of
   where
     tagged k extra = JObj (("b", JStr k) : extra)
     offerJSON o = JObj ([("slot", slotJSON (coSlot o)), ("options", JArr (map optionJSON (coOptions o)))]
-      <> maybe [] (\c -> [("compass", JStr (T.unpack (compassName c)))]) (coCompass o))
+      <> compassJSON (coCompass o))
+    -- a redemption class is its slot object plus, when known, a compass key
+    redeemJSON (RedeemSlot s c) = JObj (slotFields s <> compassJSON c)
+    compassJSON = maybe [] (\c -> [("compass", JStr (T.unpack (compassName c)))])
     optionJSON o = JObj [("priceId", JStr (T.unpack (ctoPriceId o))), ("price", priceToJSON (ctoPrice o)), ("seats", JNum (fromIntegral (ctoSeats o)))]
     -- The block codec is a render-state codec, so 'slotTaken' rides along
     -- (unlike the content codec, which never persists it).
-    slotJSON s =
-      JObj
-        [ ("date", JStr (T.unpack (slotDate s)))
-        , ("start", JStr (T.unpack (slotStart s)))
-        , ("end", JStr (T.unpack (slotEnd s)))
-        , ("area", JStr (T.unpack (slotArea s)))
-        , ("cap", JNum (fromIntegral (slotCap s)))
-        , ("taken", JNum (fromIntegral (slotTaken s)))
-        , ("description", JStr (T.unpack (slotDescription s)))
-        ]
+    slotJSON = JObj . slotFields
+    slotFields s =
+      [ ("date", JStr (T.unpack (slotDate s)))
+      , ("start", JStr (T.unpack (slotStart s)))
+      , ("end", JStr (T.unpack (slotEnd s)))
+      , ("area", JStr (T.unpack (slotArea s)))
+      , ("cap", JNum (fromIntegral (slotCap s)))
+      , ("taken", JNum (fromIntegral (slotTaken s)))
+      , ("description", JStr (T.unpack (slotDescription s)))
+      ]
 
 -- | Decode a 'Block' from wire JSON.
 blockFromJSON :: JSON -> Either String Block
@@ -981,7 +1010,7 @@ blockFromJSON v = do
       let mw = case v .:? "maxWeekly" of
             Just (JNum n) -> round n
             _ -> 0
-      BScheduleForm mw <$> mapM slotOf arr
+      BScheduleForm mw <$> mapM (\sv -> RedeemSlot <$> slotOf sv <*> compassOf sv) arr
     "upcomingClasses" -> do
       arr <- jarr' =<< v .: "offers"
       filters <- case v .:? "filters" of

@@ -91,6 +91,8 @@ import Swwstructor.Content
   , SiteSpec (siteFooter, sitePages, sitePartials, siteTheme)
   , SlotSpec (slotArea, slotDate, slotDescription, slotEnd, slotStart, slotTaken, slotCap)
   , allSectionsOf
+  , redeemPage
+  , redeemPath
   , slotIdOf
   )
 import Swwstructor.Edit
@@ -295,14 +297,18 @@ currentSiteResolved env = do
   now <- liftIO getCurrentTime
   let visible = filter (slotIsUpcoming (aeBookingCtx env) now) slots
       decorate s = s {slotArea = venueLocation venues (slotArea s)}
+      -- one venue lookup for both card kinds, on the authored area
+      compassOf s = vnCompass =<< venueForArea venues (slotArea s)
       fill (StripeCatalog title intro) | not (null items) = catalogSection title intro items
-      -- 'visible' repeats a class listed by two schedule sections; a
-      -- section shows each of its own classes once
-      fill (ScheduleClass title intro weekly ss) =
-        ScheduleClass title intro weekly (nubBy ((==) `on` slotIdOf) [decorate s | s <- visible, slotIdOf s `elem` map slotIdOf ss])
+      fill (ScheduleClass title intro weekly ss _) =
+        -- 'visible' repeats a class listed by two schedule sections; a
+        -- section shows each of its own classes once
+        let shown = nubBy ((==) `on` slotIdOf) [s | s <- visible, slotIdOf s `elem` map slotIdOf ss]
+         in ScheduleClass title intro weekly (map decorate shown)
+              (M.fromList [(slotIdOf s, c) | s <- shown, Just c <- [compassOf s]])
       fill (UpcomingClasses title intro prices filters _) =
         UpcomingClasses title intro prices [f {afArea = venueLocation venues (afArea f)} | f <- filters]
-          [ ClassOffer (decorate s) options (vnCompass =<< venueForArea venues (slotArea s))
+          [ ClassOffer (decorate s) options (compassOf s)
           | s <- sortOn (\slot -> (slotDate slot, slotStart slot)) visible
           , slotTaken s < slotCap s
           , weeklyAllows (siteMaxWeekly site0) slots s
@@ -375,9 +381,21 @@ mapAllSections f site =
     }
 
 pageByPath :: SiteSpec -> Text -> Maybe PageSpec
-pageByPath site p = lookup (norm p) [(norm (pagePath pg), pg) | pg <- sitePages site]
-  where
-    norm x = if x == "/" then "/" else "/" <> T.dropWhile (== '/') x
+pageByPath site p = lookup (normPagePath p) [(normPagePath (pagePath pg), pg) | pg <- sitePages site]
+
+normPagePath :: Text -> Text
+normPagePath x = if x == "/" then "/" else "/" <> T.dropWhile (== '/') x
+
+-- | A public page by path: the owner's page, or else the hidden derived
+-- ticket-redemption page at 'redeemPath' (so an owner page there wins).
+-- Page loads and the relayout endpoint both resolve through this, so a
+-- resized @\/redeem@ lays out the same page it first served.
+publicPage :: SiteSpec -> Text -> Maybe PageSpec
+publicPage site p = case pageByPath site p of
+  Just pg -> Just pg
+  Nothing
+    | normPagePath p == redeemPath -> redeemPage site
+    | otherwise -> Nothing
 
 -- ---------------------------------------------------------------------------
 -- The application
@@ -535,7 +553,7 @@ servePage :: AppEnv -> Text -> ActionM ()
 servePage env path = do
   ensureBookingCookie env
   site <- currentSiteResolved env
-  case pageByPath site path of
+  case publicPage site path of
     -- resolvedSection applies the template engine: header + body (includes
     -- expanded) + footer.
     Just pg -> htmlOf (renderFullPage (siteTheme site) (aeAnalytics env) (pageTitle pg) (siteFooter site) (resolvedSection site pg) defaultVp)
@@ -546,7 +564,7 @@ servePage env path = do
 serveStage :: AppEnv -> Text -> Double -> Map String Double -> ActionM ()
 serveStage env path width overrides = do
   site <- currentSiteResolved env
-  case pageByPath site path of
+  case publicPage site path of
     Just pg -> htmlOf (renderStageWith (siteTheme site) overrides (resolvedSection site pg) (Viewport width 900))
     Nothing -> status status404 >> text "no such page"
 
@@ -1894,8 +1912,8 @@ handleSlotEdit env = do
               if not (slotIsUpcoming (aeBookingCtx env) now moved) then Left "Choose a future class date."
               else if target `elem` map slotIdOf slots || S.member target occupied then Left "That date and start time are already in use. Choose another date."
               else Right [moved]
-          let edit (ScheduleClass title intro weekly ss) = ScheduleClass title intro weekly
-                (concatMap (\s -> if slotIdOf s == sid then replacement else [s]) ss)
+          let edit (ScheduleClass title intro weekly ss compasses) = ScheduleClass title intro weekly
+                (concatMap (\s -> if slotIdOf s == sid then replacement else [s]) ss) compasses
               edit other = other
           Right (mapAllSections edit site)
       case result of

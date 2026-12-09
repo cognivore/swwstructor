@@ -36,6 +36,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Swwstructor.Block
   ( Block
+  , RedeemSlot (..)
   , brandMark
   , compactBrand
   , buyButton
@@ -53,6 +54,7 @@ import Swwstructor.Block
   , priceTag
   , scheduleForm
   , upcomingClasses
+  , slotIdOf
   , slotVisible
   , subhead
   , timestamp
@@ -67,7 +69,6 @@ import Swwstructor.Content
   , Product (..)
   , SectionSpec (..)
   , SiteSpec (sitePartials)
-  , SlotSpec
   , Story (..)
   )
 import StickyWM
@@ -243,7 +244,8 @@ renderSection i spec = case spec of
         , (\t -> leafWith (prose (pfx <> "-intro") (chars t)) (subhead t)) <$> intro
         , Just (leafWith (prose (pfx <> "-body") 120) (paragraph "Online booking is being set up — please get in touch to book a class."))
         ]
-  ScheduleClass title intro maxWeekly slots -> scheduleClassSection pfx title intro maxWeekly slots
+  ScheduleClass title intro maxWeekly slots compasses ->
+    scheduleClassSection pfx title intro maxWeekly [RedeemSlot s (M.lookup (slotIdOf s) compasses) | s <- slots]
   UpcomingClasses title intro _ filters offers ->
     sectionOf [leafWith (chrome (Custom "upcoming") (pfx <> "-upcoming") 380)
       (upcomingClasses (T.pack pfx) title intro filters offers)]
@@ -361,23 +363,24 @@ productCard pfx p =
 -- engine places it, the browser's second layout pass measures its true
 -- height. With no slots at all the form degrades to a book-by-email note
 -- (mirroring the 'StripeCatalog' fallback).
-scheduleClassSection :: String -> Maybe Text -> Maybe Text -> Int -> [SlotSpec] -> Section
-scheduleClassSection pfx title intro maxWeekly slots =
+scheduleClassSection :: String -> Maybe Text -> Maybe Text -> Int -> [RedeemSlot] -> Section
+scheduleClassSection pfx title intro maxWeekly classes =
   sectionOf $
     catMaybes
       [ (\t -> leafWith (headline (pfx <> "-h") (chars t)) (heading t)) <$> title
       , (\t -> leafWith (prose (pfx <> "-intro") (chars t)) (subhead t)) <$> intro
       , Just $
-          if null slots
+          if null classes
             then leafWith (prose (pfx <> "-body") 120) (paragraph "Scheduling opens soon \x2014 please get in touch to arrange your class.")
-            else leafWith (chrome (Custom "schedule") (pfx <> "-form") (formHeight slots)) (scheduleForm maxWeekly slots)
+            else leafWith (chrome (Custom "schedule") (pfx <> "-form") formHeight) (scheduleForm maxWeekly classes)
       ]
   where
-    -- One ~330px row of cards per three classes + the fields; the relayout
+    -- One ~360px row of cards per three classes + the fields; the relayout
     -- pass measures reality.
-    formHeight ss =
-      let rows = (length (filter (slotVisible maxWeekly ss) ss) + 2) `div` 3
-       in 300 + 330 * fromIntegral rows
+    formHeight =
+      let ss = map rsSlot classes
+          rows = (length (filter (slotVisible maxWeekly ss) ss) + 2) `div` 3
+       in 300 + 360 * fromIntegral rows
 
 richColumnsSection :: String -> Maybe Text -> [Text] -> Section
 richColumnsSection pfx title cols =

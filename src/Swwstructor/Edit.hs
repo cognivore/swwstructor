@@ -70,6 +70,7 @@ import Swwstructor.Content
   , SlotSpec (SlotSpec)
   , Story
   , imageRef
+  , scheduleClass
   , story
   )
 import Swwstructor.Money (Currency (EUR), Price (Price), Cents (Cents))
@@ -141,7 +142,7 @@ blankSection tag = case tag of
   "storyRow" -> Just (StoryRow [blankStory])
   "productGrid" -> Just (ProductGrid (Just "Shop") Nothing [blankProduct 0])
   "stripeCatalog" -> Just (StripeCatalog (Just "Book a class") Nothing)
-  "scheduleClass" -> Just (ScheduleClass (Just "Schedule your class") (Just "Bought a ticket? Pick your date below.") 0 [blankSlot])
+  "scheduleClass" -> Just (scheduleClass (Just "Schedule your class") (Just "Bought a ticket? Pick your date below.") 0 [blankSlot])
   "upcomingClasses" -> Just (UpcomingClasses (Just "Book your next class") Nothing [] [] [])
   "richColumns" -> Just (RichColumns (Just "Section title") ["First column.", "Second column."])
   "gallery" -> Just (Gallery (Just "Gallery") [imageRef "A picture"])
@@ -237,12 +238,12 @@ addSection path tag site = case blankSection tag of
 appendClass :: SlotSpec -> SiteSpec -> SiteSpec
 appendClass slot site = case schedules of
   (path, i, updated) : _ -> setSectionAt path i updated site
-  [] -> overContainer "/classes" (<> [ScheduleClass (Just "Schedule your class") Nothing 0 [slot]])
+  [] -> overContainer "/classes" (<> [scheduleClass (Just "Schedule your class") Nothing 0 [slot]])
           (addPage "/classes" "Classes" site)
   where
     paths = "/classes" : filter (/= "/classes") (map pagePath (sitePages site)) <> map partialPath (partialNames site)
-    schedules = [(path, i, ScheduleClass title intro weekly (slots <> [slot]))
-                | path <- paths, (i, ScheduleClass title intro weekly slots) <- zip [0..] (sectionsOf path site)]
+    schedules = [(path, i, ScheduleClass title intro weekly (slots <> [slot]) compasses)
+                | path <- paths, (i, ScheduleClass title intro weekly slots compasses) <- zip [0..] (sectionsOf path site)]
 
 deleteSection :: Text -> Int -> SiteSpec -> SiteSpec
 deleteSection path i = overContainer path (dropIndex i)
@@ -318,7 +319,7 @@ addListItem listName sec = case (sec, listName) of
   (FeatureSplit r g m rl, "rail") -> FeatureSplit r g m (rl <> [blankStory])
   (StoryRow ss, "stories") -> StoryRow (ss <> [blankStory])
   (ProductGrid t i ps, "products") -> ProductGrid t i (ps <> [blankProduct (length ps)])
-  (ScheduleClass t i mw ss, "slots") -> ScheduleClass t i mw (ss <> [blankSlot])
+  (ScheduleClass t i mw ss cs, "slots") -> ScheduleClass t i mw (ss <> [blankSlot]) cs
   (RichColumns t cs, "columns") -> RichColumns t (cs <> ["New column."])
   (Gallery t imgs, "images") -> Gallery t (imgs <> [imageRef "A picture"])
   (NavStrip ls sticky, "links") -> NavStrip (ls <> [NavLink "Link" "/"]) sticky
@@ -332,7 +333,7 @@ deleteListItem listName i sec = case (sec, listName) of
   (FeatureSplit r g m rl, "rail") -> FeatureSplit r g m (dropIndex i rl)
   (StoryRow ss, "stories") -> StoryRow (dropIndex i ss)
   (ProductGrid t ix ps, "products") -> ProductGrid t ix (dropIndex i ps)
-  (ScheduleClass t ix mw ss, "slots") -> ScheduleClass t ix mw (dropIndex i ss)
+  (ScheduleClass t ix mw ss cs, "slots") -> ScheduleClass t ix mw (dropIndex i ss) cs
   (RichColumns t cs, "columns") -> RichColumns t (dropIndex i cs)
   (Gallery t imgs, "images") -> Gallery t (dropIndex i imgs)
   (NavStrip ls sticky, "links") -> NavStrip (dropIndex i ls) sticky

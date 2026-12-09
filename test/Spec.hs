@@ -22,6 +22,7 @@ import Swwstructor.Block
   , HtmlBlock (runHtmlBlock)
   , NavLink (NavLink)
   , PlainBlock (runPlainBlock)
+  , RedeemSlot (..)
   , addDaysIso
   , blockFromJSON
   , blockToJSON
@@ -224,7 +225,7 @@ sinkSite =
             , CtaBand "Subscribe" (Just "for 50p a week") (Just (Cta "Subscribe" "/sub"))
             , Contact "Visit" (Just "come by") (Just "hello@example.test")
             , ProseSection (Just "Note") (Just "Heading") "Some prose."
-            , ScheduleClass (Just "Schedule your class") (Just "Pick a date.") 3 demoSlots
+            , scheduleClass (Just "Schedule your class") (Just "Pick a date.") 3 demoSlots
             , FooterBand "the end"
             ]
         ]
@@ -362,7 +363,7 @@ blockRoundTrip = do
         , BMuted (BHeading "h")
         , BLinkText "l" "/l"
         , BEmailReveal
-        , BScheduleForm 3 [SlotSpec "2026-09-01" "11:00" "13:00" "Islington" 6 3 "", SlotSpec "2026-11-18" "19:30" "21:30" "Ukiyo" 8 0 "Okashi School x [Ukiyo](https://ukiyohandrollbar.com/)"]
+        , BScheduleForm 3 [RedeemSlot (SlotSpec "2026-09-01" "11:00" "13:00" "Islington" 6 3 "") Nothing, RedeemSlot (SlotSpec "2026-11-18" "19:30" "21:30" "Ukiyo" 8 0 "Okashi School x [Ukiyo](https://ukiyohandrollbar.com/)") (Just CompassCentral), RedeemSlot (SlotSpec "2026-12-15" "18:30" "20:30" "JUJUHOME" 8 1 "Mochi and Matcha") (Just CompassEast)]
         , BUpcomingClasses "s2" (Just "Book a class") Nothing [AreaFilter "Central: Ukiyo" "Ukiyo"]
             [ClassOffer (SlotSpec "2026-11-18" "19:00" "21:00" "Ukiyo" 8 2 "Mochi with tea")
               [ClassTicketOption "price_single" (price Money.GBP 80) 1, ClassTicketOption "price_double" (price Money.GBP 150) 2] Nothing
@@ -620,8 +621,13 @@ scheduleTests = do
         , SlotSpec "2026-09-08" "14:00" "16:00" "Marylebone / Clerkenwell" 6 5 ""
         , SlotSpec "2026-08-28" "19:30" "21:30" "Ukiyo, Covent Garden" 8 0 "Okashi School x [Ukiyo](https://ukiyohandrollbar.com/) **\"Mochi Daifuku with Tea and Sake\"**"
         ]
-      render mw ss = renderHtml (renderStage nytTheme (renderSection 0 (ScheduleClass (Just "Schedule") Nothing mw ss)) (Viewport 1180 900))
+      renderWith compasses mw ss = renderHtml (renderStage nytTheme (renderSection 0 (ScheduleClass (Just "Schedule") Nothing mw ss compasses)) (Viewport 1180 900))
+      render = renderWith M.empty
       html = render 3 slots
+      -- the server's venue projection: Ukiyo central, Marylebone east, the
+      -- Islington class without a venue in the book
+      placed = renderWith (M.fromList [("2026-08-28-1930", CompassCentral), ("2026-09-08-1400", CompassEast)]) 3 slots
+      cardOf sid h = T.takeWhile (/= '\0') (T.replace "</label>" "\0" (snd (T.breakOn ("value=\"" <> sid <> "\"") h)))
       -- Week-cap scenario: cap 1, one session already started that week —
       -- the week's other empty slot must vanish, the started one stays.
       capSlots =
@@ -630,7 +636,7 @@ scheduleTests = do
         , SlotSpec "2026-09-08" "14:00" "16:00" "A" 6 0 "" -- next week, unaffected
         ]
       capHtml = render 1 capSlots
-      persisted = sectionSpecToJSON (ScheduleClass Nothing Nothing 3 [SlotSpec "2026-09-01" "14:00" "16:00" "A" 6 3 "", SlotSpec "2026-09-02" "19:30" "21:30" "B" 8 0 "A *partner* evening"])
+      persisted = sectionSpecToJSON (ScheduleClass Nothing Nothing 3 [SlotSpec "2026-09-01" "14:00" "16:00" "A" 6 3 "", SlotSpec "2026-09-02" "19:30" "21:30" "B" 8 0 "A *partner* evening"] (M.fromList [("2026-09-01-1400", CompassEast)]))
   sequence
     [ check "form posts to /schedule" ("action=\"/schedule\"" `T.isInfixOf` html)
     , check "one card per bookable class (full ones absent)" (T.count "class=\"sww-slotcard\"" html == 3)
@@ -653,10 +659,45 @@ scheduleTests = do
     , check "date arithmetic crosses months both ways" (addDaysIso 7 "2026-08-31" == "2026-09-07" && addDaysIso (-3) "2026-09-02" == "2026-08-30")
     , check "slot ids strip the colon" (slotIdOf (SlotSpec "2026-09-01" "14:00" "16:00" "A" 6 0 "") == "2026-09-01-1400")
     , check "grouping preserves first-appearance order" (map fst (groupSlotsByArea slots) == ["Islington / Finsbury Park", "Marylebone / Clerkenwell", "Ukiyo, Covent Garden"])
-    , check "live counts are NOT persisted; maxWeekly + descriptions ARE" (sectionSpecFromJSON persisted == Right (ScheduleClass Nothing Nothing 3 [SlotSpec "2026-09-01" "14:00" "16:00" "A" 6 0 "", SlotSpec "2026-09-02" "19:30" "21:30" "B" 8 0 "A *partner* evening"]))
-    , check "a class without a description persists no description key" (not ("description" `T.isInfixOf` T.pack (encode (sectionSpecToJSON (ScheduleClass Nothing Nothing 0 [SlotSpec "2026-09-01" "14:00" "16:00" "A" 6 0 ""])))))
+    , check "live counts are NOT persisted; maxWeekly + descriptions ARE" (sectionSpecFromJSON persisted == Right (scheduleClass Nothing Nothing 3 [SlotSpec "2026-09-01" "14:00" "16:00" "A" 6 0 "", SlotSpec "2026-09-02" "19:30" "21:30" "B" 8 0 "A *partner* evening"]))
+    , check "venue compass points are NOT persisted" (not ("compass" `T.isInfixOf` T.pack (encode persisted)))
+    , check "a class without a description persists no description key" (not ("description" `T.isInfixOf` T.pack (encode (sectionSpecToJSON (scheduleClass Nothing Nothing 0 [SlotSpec "2026-09-01" "14:00" "16:00" "A" 6 0 ""])))))
+    , check "a redemption card's head holds its date, then its venue's compass"
+        (let card = cardOf "2026-08-28-1930" placed; at m = T.length (fst (T.breakOn m card))
+          in all (`T.isInfixOf` card) ["sww-slotcard-head", "<span class=\"sww-sr\">Location: </span>central</span>", "sww-compass-halo"]
+               && at "sww-slotcard-month" < at "sww-class-compass" && at "sww-class-compass" < at "sww-slotcard-time")
+    , check "a redemption card then names the class and its address"
+        (let card = cardOf "2026-08-28-1930" placed; at m = T.length (fst (T.breakOn m card))
+          in at "sww-slotcard-time" < at "sww-slotcard-desc" && at "sww-slotcard-desc" < at "sww-slotcard-area\">Ukiyo, Covent Garden<")
+    , check "each card points its own venue's way" ("rotate(90 16 16)" `T.isInfixOf` cardOf "2026-09-08-1400" placed)
+    , check "a class whose venue has no compass draws none" (not ("sww-class-compass" `T.isInfixOf` cardOf "2026-09-01-1400" placed) && not ("sww-class-compass" `T.isInfixOf` html))
+    , check "a class without a description is titled like a booking card" ("sww-slotcard-desc\">Japanese pastry workshop<" `T.isInfixOf` cardOf "2026-09-01-1400" html)
+    , check "a redemption card holds only phrasing content (valid inside its label)" (not ("<div" `T.isInfixOf` cardOf "2026-08-28-1930" placed))
     , check "generateSlots expands a fortnight plan" (let g = generateSlots "2026-09-01" "2026-09-13" [0 .. 6] [("14:00", "16:00"), ("18:00", "20:00")] "X" 6 in length g == 26 && all ((== "X") . slotArea) g)
     , check "generateSlots respects weekday selection" (let g = generateSlots "2026-09-01" "2026-09-13" [5, 6] [("14:00", "16:00")] "X" 6 in map slotDate g == ["2026-09-05", "2026-09-06", "2026-09-12", "2026-09-13"])
+    ]
+
+-- The hidden page at /redeem: derived from the site's redemption sections,
+-- never stored.
+redeemPageTests :: IO [Bool]
+redeemPageTests = do
+  section "hidden redemption page"
+  let ukiyo = SlotSpec "2026-12-09" "19:00" "21:00" "Ukiyo, Covent Garden" 8 0 "Mochi with tea"
+      juju = SlotSpec "2026-12-15" "18:30" "20:30" "JUJUHOME, Hackney Wick" 8 0 "Mochi and matcha"
+      siteWith pages partials = SiteSpec "Okashi School" "Fixture" Nothing nytTheme [] Nothing pages partials
+      classes = ScheduleClass (Just "Redeem a ticket") (Just "Choose your evening.") 3 [ukiyo]
+        (M.fromList [(slotIdOf ukiyo, CompassCentral)])
+      gifts = ScheduleClass (Just "Gifts") Nothing 2 [ukiyo, juju] (M.fromList [(slotIdOf juju, CompassEast)])
+      site2 = siteWith [PageSpec "/classes" "Classes" [ProseSection Nothing Nothing "Hello", classes], PageSpec "/gifts" "Gifts" [gifts]] []
+      noSchedule = siteWith [PageSpec "/classes" "Classes" [ProseSection Nothing Nothing "Hello"]] []
+      untitled = siteWith [] [Partial "book" [scheduleClass Nothing Nothing 0 [ukiyo]]]
+  sequence
+    [ check "the page lives at /redeem, titled by its section" (fmap pagePath (redeemPage site2) == Just "/redeem" && fmap pageTitle (redeemPage site2) == Just "Redeem a ticket \x2014 Okashi School")
+    , check "it holds one redemption section with the first section's title and intro, every class once, the largest weekly cap and every compass"
+        (fmap pageSections (redeemPage site2) == Just [ScheduleClass (Just "Redeem a ticket") (Just "Choose your evening.") 3 [ukiyo, juju] (M.fromList [(slotIdOf ukiyo, CompassCentral), (slotIdOf juju, CompassEast)])])
+    , check "a site without a redemption section has no /redeem page" (redeemPage noSchedule == Nothing)
+    , check "a section kept in a partial still gets the page, under a default title"
+        (fmap pageSections (redeemPage untitled) == Just [scheduleClass (Just "Redeem a ticket") Nothing 0 [ukiyo]])
     ]
 
 upcomingTests :: IO [Bool]
@@ -737,6 +778,7 @@ main = do
         , checkoutTests
         , catalogTests
         , scheduleTests
+        , redeemPageTests
         , upcomingTests
         , moneyTests
         , markdownTests

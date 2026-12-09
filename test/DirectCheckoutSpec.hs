@@ -22,7 +22,7 @@ import Network.Wai (defaultRequest, requestHeaders, requestMethod)
 import Network.Wai.Test (SRequest (..), runSession, setPath, simpleBody, simpleHeaders, simpleStatus, srequest)
 import StickyWM (JSON (..), decode, encode, (.:?))
 import Swwstructor.Checkout (CheckoutError (..), Url (..))
-import Swwstructor.Content (AreaFilter (..), Availability (..), PageSpec (..), SectionSpec (..), SiteSpec (..), SlotSpec (..), slotIdOf)
+import Swwstructor.Content (AreaFilter (..), Availability (..), PageSpec (..), SectionSpec (..), SiteSpec (..), SlotSpec (..), scheduleClass, slotIdOf)
 import Swwstructor.Block (Compass (..))
 import Swwstructor.Money (Currency (GBP), cents, price)
 import Swwstructor.Plugins.StripeCatalog (CatalogItem (..), parsePriceCatalogJSON)
@@ -63,8 +63,8 @@ exercise dir = do
       paused = single {ciPriceId = "price_paused", ciAvailability = NotOffered}
       prices = ["price_single", "price_double", "price_paused"]
       siteData = SiteSpec "Okashi School" "Fixture" Nothing nytTheme [] Nothing
-        [ PageSpec "/classes" "Classes" [UpcomingClasses (Just "Book a class") Nothing prices [AreaFilter "Central: Ukiyo" "Ukiyo, Covent Garden"] [], ScheduleClass Nothing Nothing 0 slots]
-        , PageSpec "/gifts" "Gifts" [ScheduleClass Nothing Nothing 0 slots]
+        [ PageSpec "/classes" "Classes" [UpcomingClasses (Just "Book a class") Nothing prices [AreaFilter "Central: Ukiyo" "Ukiyo, Covent Garden"] [], scheduleClass Nothing Nothing 0 slots]
+        , PageSpec "/gifts" "Gifts" [scheduleClass Nothing Nothing 0 slots]
         ] []
       webhookSecret = "fixture-webhook-secret"
       secretPath = dir </> "secrets.enc"
@@ -194,6 +194,27 @@ exercise dir = do
     ("data-class-filter=\"0\"" `T.isInfixOf` textOf classesPage && "8 Slingsby Place" `T.isInfixOf` textOf classesPage)
   check "a class card shows its venue's compass point from the venue book"
     ("<span class=\"sww-sr\">Location: </span>central</span>" `T.isInfixOf` textOf classesPage && "sww-class-head-compass" `T.isInfixOf` textOf classesPage)
+  -- The hidden redemption page: the same schedule on its own, each card
+  -- resolved through the venue book exactly as the booking cards are.
+  redeem <- get "/redeem"
+  let redeemHtml = textOf redeem
+      cardsFor s = T.count ("name=\"slot\" value=\"" <> slotIdOf s <> "\"") redeemHtml
+  check "the hidden redemption page serves the redemption form"
+    (status redeem == 200 && all (`T.isInfixOf` redeemHtml) ["action=\"/schedule\"", "name=\"code\"", "name=\"name\"", "<title>Redeem a ticket"])
+  check "each redemption card shows its venue's compass, title and address"
+    (all (`T.isInfixOf` redeemHtml) ["class=\"sww-slotcard-head\"", "<span class=\"sww-sr\">Location: </span>central</span>", "Mochi with tea", "UKIYO, 8 Slingsby Place, London WC2E 9AB"])
+  check "a class on two schedule sections gets one redemption card"
+    (map cardsFor [first, lastPlace, later] == [1, 1, 1])
+  check "a past class gets no redemption card" (cardsFor past == 0)
+  check "the redemption page stays out of the navigation" (not ("href=\"/redeem\"" `T.isInfixOf` redeemHtml) && not ("href=\"/redeem\"" `T.isInfixOf` textOf classesPage))
+  redeemStage <- get "/layout?w=760&path=/redeem"
+  check "a resized redemption page relays out the same form"
+    (status redeemStage == 200 && "class=\"sww-slotcard-head\"" `T.isInfixOf` textOf redeemStage && "central</span>" `T.isInfixOf` textOf redeemStage)
+  -- in a redemption card the compass follows the date's span; in a booking
+  -- card it follows a div, so this counts redemption cards only
+  let redemptionCompasses = T.count "</span><span class=\"sww-class-compass\">"
+  check "the class page's redemption cards show the compass too"
+    (redemptionCompasses (textOf classesPage) == 3 && redemptionCompasses redeemHtml == 3)
   check "a class listed by two schedule sections gets one card on each page"
     (T.count "class=\"sww-slotcard\"" (textOf classesPage) == 3)
   -- A hand-edited, unreadable compass point drops; the venue book survives.
@@ -208,6 +229,19 @@ exercise dir = do
   let ordinaryCode = codeOf ordinaryCookie
   staffLogin <- request methodPost "/admin/login" [(hContentType, "application/x-www-form-urlencoded")] (form [("password", "fixture-password")])
   let staff = maybe "" (BC.takeWhile (/= ';')) (lookup "Set-Cookie" (simpleHeaders staffLogin))
+  dashboard <- request methodGet "/admin" [("Cookie", staff)] ""
+  check "the admin lists the hidden redemption page and where to edit it"
+    (all (`T.isInfixOf` textOf dashboard) [">/redeem</span>", "Hidden page, not in the menu", "href=\"/admin/page?path=/classes\""])
+  sectionEditor <- request methodGet "/admin/section?path=/classes&i=1" [("Cookie", staff)] ""
+  check "the redemption section editor says it also lives at /redeem"
+    ("has a page of its own at <a href=\"/redeem\"" `T.isInfixOf` textOf sectionEditor)
+  -- An owner page at the same address replaces the derived one.
+  _ <- either (fail . T.unpack) pure =<< modifySite site (\s -> s {sitePages = sitePages s <> [PageSpec "/redeem" "Owner redeem" [ProseSection Nothing (Just "Owner words") "Ask at the door."]]})
+  ownerRedeem <- get "/redeem"
+  ownerDashboard <- request methodGet "/admin" [("Cookie", staff)] ""
+  check "an owner page at /redeem wins over the derived page"
+    ("Owner words" `T.isInfixOf` textOf ownerRedeem && not ("action=\"/schedule\"" `T.isInfixOf` textOf ownerRedeem) && not ("Hidden page, not in the menu" `T.isInfixOf` textOf ownerDashboard))
+  _ <- either (fail . T.unpack) pure =<< modifySite site (\s -> s {sitePages = filter ((/= "/redeem") . pagePath) (sitePages s)})
   managePage <- request methodGet "/admin/bookings" [("Cookie", staff)] ""
   let editSlot cookie csrf action s date = request methodPost "/admin/bookings/slot"
         [("Cookie", cookie), (hContentType, "application/x-www-form-urlencoded")]
@@ -378,7 +412,7 @@ exercise dir = do
   check "paid cancellation race never releases a paid place" . (== [3]) =<< occupancy later
 
   -- A future content change cannot erase the date/class snapshot of a payment.
-  either (fail . T.unpack) pure =<< modifySite site (\s -> s {sitePages = [PageSpec "/classes" "Classes" [UpcomingClasses Nothing Nothing prices [] [], ScheduleClass Nothing Nothing 0 [later]]]})
+  either (fail . T.unpack) pure =<< modifySite site (\s -> s {sitePages = [PageSpec "/classes" "Classes" [UpcomingClasses Nothing Nothing prices [] [], scheduleClass Nothing Nothing 0 [later]]]})
   upsertVenue venues (Venue "ukiyo" "UKIYO" "A different future address" "Ukiyo, Covent Garden" "" "" True Nothing)
   snapshotPage <- get (path "/booking/" ordinaryCode "")
   calendar <- get (path "/booking/" ordinaryCode "/calendar.ics")
@@ -587,7 +621,7 @@ exercise dir = do
       third = next {slotDate = "2031-02-15"}
       fourth = next {slotDate = "2031-02-22"}
       fifth = next {slotDate = "2031-03-01"}
-      fallbackSite = siteData {sitePages = [PageSpec "/classes" "Classes" [ScheduleClass Nothing Nothing 0 [sold, next, third, fourth, fifth]]]}
+      fallbackSite = siteData {sitePages = [PageSpec "/classes" "Classes" [scheduleClass Nothing Nothing 0 [sold, next, third, fourth, fifth]]]}
   _ <- modifySite site (const fallbackSite)
   soldCode <- newTicketCode bookings
   _ <- issueTicket bookings "pi_sold_fixture" soldCode "Existing ticket" "7"
@@ -632,7 +666,7 @@ exercise dir = do
   fallbackTickets <- filter ((== fallbackCode) . tkCode) <$> listTickets bookings
   check "payment books the explicitly selected alternative" (case fallbackTickets of [ticket] -> maybe False ((== slotIdOf next) . redSlotId) (tkRedemption ticket); _ -> False)
   check "fallback checkout never changes the invitation URL or saved terms" . (== immutableInvite) =<< lookupInvitation bookings (Inv.invitationToken fallbackInvite)
-  _ <- modifySite site (const fallbackSite {sitePages = [PageSpec "/classes" "Classes" [ScheduleClass Nothing Nothing 0 [sold {slotCap = 9}, next, third, fourth, fifth]]]})
+  _ <- modifySite site (const fallbackSite {sitePages = [PageSpec "/classes" "Classes" [scheduleClass Nothing Nothing 0 [sold {slotCap = 9}, next, third, fourth, fifth]]]})
   (_, reopenedPage, reopenedCookie) <- openInvite fallbackInvite
   check "when the promoted event has room again the alternatives disappear"
     (dateButton (slotIdOf sold) `T.isInfixOf` textOf reopenedPage && T.count "name=\"slot\"" (textOf reopenedPage) == 1)

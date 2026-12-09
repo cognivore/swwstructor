@@ -21,7 +21,7 @@ import Network.HTTP.Types (hContentType, hLocation, methodGet, methodPost, statu
 import Network.Wai (defaultRequest, requestHeaders, requestMethod)
 import Network.Wai.Test (SRequest (..), runSession, setPath, simpleBody, simpleHeaders, simpleStatus, srequest)
 import StickyWM (JSON (..), encode)
-import Swwstructor.Content (PageSpec (..), SectionSpec (..), SiteSpec (..), SlotSpec (..), slotIdOf)
+import Swwstructor.Content (PageSpec (..), SiteSpec (..), SlotSpec (..), scheduleClass, slotIdOf)
 import Swwstructor.Server.App (AppEnv (..), Stage (Test), swwApp)
 import Swwstructor.Server.DirectStripe (liveDirectStripe)
 import Swwstructor.Server.CompensationStripe
@@ -60,7 +60,7 @@ main = bracket sandbox removeDirectoryRecursive exercise
 exercise :: FilePath -> IO ()
 exercise dir = do
   let slot = SlotSpec "2027-01-13" "19:30" "21:30" "Ukiyo, Covent Garden" 8 0 "Mochi class"
-      fixture = SiteSpec "Okashi School" "Test fixture" Nothing nytTheme [] Nothing [PageSpec "/classes" "Classes" [ScheduleClass Nothing Nothing 3 [slot]]] []
+      fixture = SiteSpec "Okashi School" "Test fixture" Nothing nytTheme [] Nothing [PageSpec "/classes" "Classes" [scheduleClass Nothing Nothing 3 [slot]]] []
       secretFile = dir </> "secrets.enc"
       paymentFile = dir </> "payment-codes.json"
       webhookSecret = "fixture-webhook-secret"

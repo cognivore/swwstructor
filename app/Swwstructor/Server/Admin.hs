@@ -29,7 +29,7 @@ module Swwstructor.Server.Admin
   , appendGeneratedSlots
   ) where
 
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.List (nub)
 import qualified Data.Set as S
 import Data.Text (Text)
@@ -51,6 +51,9 @@ import Swwstructor.Content
   , SiteSpec (siteDescription, sitePages, sitePartials, siteTitle)
   , SlotSpec (..)
   , Story (..)
+  , redeemPage
+  , redeemPath
+  , scheduleClass
   , slotIdOf
   )
 import Swwstructor.Plugins.StripeCatalog (CatalogItem (..))
@@ -58,7 +61,7 @@ import Swwstructor.Server.Booking (Redemption (..), Ticket (..), takenFor, Cance
 import Swwstructor.Server.ReservationEmail
 import Swwstructor.Server.Media (MediaEntry (..))
 import Swwstructor.Server.Venues (Venue (..))
-import Swwstructor.Edit (generateSlots, isPartialPath, sectionKinds, sectionLabelOf)
+import Swwstructor.Edit (generateSlots, isPartialPath, pageIndex, partialPath, sectionKinds, sectionLabelOf)
 import Swwstructor.Html (Html, el, elAttr, esc, htmlConcat, rawHtml, voidElAttr)
 import Swwstructor.Money
   ( Cents (Cents)
@@ -282,6 +285,7 @@ dashboardPage site fl =
                 htmlConcat
                   [ el "h2" (esc "Pages")
                   , htmlConcat (map pageRow (sitePages site))
+                  , redeemRow
                   , elAttr "h3" [("style", "margin-top:16px")] (esc "Add a page")
                   , elAttr "form" [("method", "post"), ("action", "/admin/page/new")] $
                       elAttr "div" [("class", "row")] (ipt "text" "path" "Path (e.g. /about)" "" <> ipt "text" "title" "Title" "")
@@ -298,6 +302,27 @@ dashboardPage site fl =
           , elAttr "a" [("href", "/admin/page?path=" <> pagePath pg)] (esc "Edit")
           , elAttr "form" [("method", "post"), ("action", "/admin/page/delete")] (hidden "path" (pagePath pg) <> btn "danger" "delete" "Delete")
           ]
+    -- The hidden redemption page is derived, not stored: list it so the
+    -- owner knows it exists, and send "Edit" to the section that feeds it.
+    -- An owner page at the same path replaces it (and is listed above).
+    redeemRow = case (pageIndex redeemPath site, redeemPage site, redeemSource) of
+      (Nothing, Just _, Just source) ->
+        elAttr "div" [("class", "sec")] $
+          htmlConcat
+            [ elAttr "span" [("class", "kind")] (esc redeemPath)
+            , elAttr "span" [("class", "sum")] (esc ("Hidden page, not in the menu \x2014 for QR codes and links. It shows the redemption section from " <> sourceLabel source <> "."))
+            , elAttr "a" [("href", redeemPath), ("target", "_blank")] (esc "View \x2197")
+            , elAttr "a" [("href", "/admin/page?path=" <> source)] (esc "Edit")
+            ]
+      _ -> mempty
+    redeemSource =
+      listToMaybe
+        ( [pagePath pg | pg <- sitePages site, any isSchedule (pageSections pg)]
+            <> [partialPath (partialName pt) | pt <- sitePartials site, any isSchedule (partialSections pt)]
+        )
+    sourceLabel source = if isPartialPath source then "a shared partial" else source
+    isSchedule ScheduleClass{} = True
+    isSchedule _ = False
 
 -- ---------------------------------------------------------------------------
 -- Page editor (split: sections on the left, live preview on the right)
@@ -421,7 +446,7 @@ sectionSummary s = case s of
   ProductGrid t _ ps -> fromMaybe "Shop" t <> " (" <> T.pack (show (length ps)) <> " products)"
   StripeCatalog t _ -> fromMaybe "Book a class" t <> " (live from your Stripe catalogue)"
   UpcomingClasses t _ prices _ _ -> fromMaybe "Book your next class" t <> " (" <> T.pack (show (length prices)) <> " ticket options)"
-  ScheduleClass t _ mw slots ->
+  ScheduleClass t _ mw slots _ ->
     fromMaybe "Schedule a class" t
       <> " (" <> T.pack (show (length slots)) <> " slots"
       <> (if mw > 0 then ", max " <> T.pack (show mw) <> "/week" else "")
@@ -511,8 +536,12 @@ sectionFields partials s = case s of
     elAttr "p" [("class", "muted")] (esc "This section shows your LIVE Stripe catalogue \x2014 names, prices and photos come straight from Stripe and refresh automatically. To change the products, edit them at dashboard.stripe.com \x2192 Product catalogue; there is nothing to maintain here.")
       <> ipt "text" "title" "Title above the grid (optional)" (orEmpty t)
       <> txtArea "intro" "Intro line (optional)" (orEmpty intro)
-  ScheduleClass t intro maxWeekly slots ->
+  ScheduleClass t intro maxWeekly slots _ ->
     elAttr "p" [("class", "muted")] (esc "Students who bought a class cash their ticket in here: they pick a class card, enter their ticket code and the name they'd like to be called, and the class lands on the staff calendar. They get a booking page with a calendar file to save. Classes that fill up (or are claimed whole by a private ticket) disappear by themselves.")
+      <> elAttr "p" [("class", "hint")] (
+        esc "This form also has a page of its own at "
+          <> elAttr "a" [("href", redeemPath), ("target", "_blank")] (esc redeemPath)
+          <> esc " \x2014 hidden from the menu, for QR codes and printed links. Each card shows the venue's compass point, the class title and the address; what you change here shows there too.")
       <> ipt "text" "title" "Title (optional)" (orEmpty t)
       <> txtArea "intro" "Intro (optional)" (orEmpty intro)
       <> ipt "number" "maxWeekly" "Most classes you'll teach in one week (0 = no limit)" (T.pack (show maxWeekly))
@@ -1285,7 +1314,7 @@ parseSection old ps = case old of
   StoryRow{} -> StoryRow (stories "stories")
   ProductGrid{} -> ProductGrid (opt "title") (opt "intro") (products "products")
   StripeCatalog{} -> StripeCatalog (opt "title") (opt "intro")
-  ScheduleClass{} -> ScheduleClass (opt "title") (opt "intro") (max 0 (intF "maxWeekly" 0)) (slots "slots")
+  ScheduleClass{} -> scheduleClass (opt "title") (opt "intro") (max 0 (intF "maxWeekly" 0)) (slots "slots")
   UpcomingClasses{} -> UpcomingClasses (opt "title") (opt "intro") (filter (not . T.null) (map T.strip (T.lines (req "priceIds")))) (areaFilters "areaFilters") []
   RichColumns{} -> RichColumns (opt "title") (texts "columns")
   Gallery{} -> Gallery (opt "title") (images "images")
@@ -1362,8 +1391,8 @@ parseSection old ps = case old of
 -- into slots and append them to a @scheduleClass@ section (a no-op for any
 -- other kind, or when the range/windows are empty).
 appendGeneratedSlots :: [(Text, Text)] -> SectionSpec -> SectionSpec
-appendGeneratedSlots ps (ScheduleClass t i mw ss) =
-  ScheduleClass t i mw (ss <> generated)
+appendGeneratedSlots ps (ScheduleClass t i mw ss cs) =
+  ScheduleClass t i mw (ss <> generated) cs
   where
     look k = T.strip (fromMaybe "" (lookup k ps))
     days = [j | j <- [0 .. 6], lookup ("gen-day-" <> T.pack (show j)) ps == Just "on"]

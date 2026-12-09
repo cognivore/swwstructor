@@ -30,6 +30,7 @@ module Swwstructor.Content
     -- * Sections, pages, sites
   , HeroContent (..)
   , SectionSpec (..)
+  , scheduleClass
   , PageSpec (..)
   , Partial (..)
   , SiteSpec (..)
@@ -37,6 +38,8 @@ module Swwstructor.Content
     -- * Derived
   , pricedItems
   , allSectionsOf
+  , redeemPath
+  , redeemPage
 
     -- * JSON codec
   , imageRefToJSON
@@ -51,10 +54,15 @@ module Swwstructor.Content
   , siteSpecFromJSON
   ) where
 
+import Data.Function (on)
+import Data.List (nubBy)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as M
 import Data.Text (Text)
 import qualified Data.Text as T
 import Swwstructor.Block
   ( BuyTarget (BuyTarget)
+  , Compass
   , NavLink (NavLink)
   , SlotSpec (..)
   , ClassOffer (..)
@@ -177,8 +185,10 @@ data SectionSpec
     -- optional intro, a per-week session cap — 0 for none — and the
     -- owner-defined slots). A buyer's checkout issues a ticket; this section
     -- lets them cash it in for a concrete slot. The server injects live
-    -- availability into 'slotTaken' at render time.
-    ScheduleClass !(Maybe Text) !(Maybe Text) !Int ![SlotSpec]
+    -- availability into 'slotTaken' at render time, and the last field: each
+    -- slot's venue compass point by 'slotIdOf', a transient projection of
+    -- the venue book that is never owner content and never persisted.
+    ScheduleClass !(Maybe Text) !(Maybe Text) !Int ![SlotSpec] !(Map Text Compass)
   | -- | Dated checkout. Prices are explicitly permitted owner configuration;
     -- offers are a transient server projection of the schedule and catalogue.
     -- Area filters are owner-named venue chips (label + slot area).
@@ -250,6 +260,36 @@ pricedItems site =
 allSectionsOf :: SiteSpec -> [SectionSpec]
 allSectionsOf site =
   concatMap pageSections (sitePages site) <> concatMap partialSections (sitePartials site)
+
+-- | An owner-authored \"schedule a class\" section: title, intro, weekly
+-- cap and slots, with no server projection yet (no venue compass points).
+scheduleClass :: Maybe Text -> Maybe Text -> Int -> [SlotSpec] -> SectionSpec
+scheduleClass title intro maxWeekly slots = ScheduleClass title intro maxWeekly slots M.empty
+
+-- | Where the hidden ticket-redemption page lives: a fixed address for QR
+-- codes and printed links, never added to the navigation.
+redeemPath :: Text
+redeemPath = "/redeem"
+
+-- | The hidden page at 'redeemPath': the site's \"schedule a class\"
+-- redemption form on its own. It is derived, not stored, so the owner edits
+-- it where the section lives and the classes stay in one place. Title and
+-- intro come from the first such section; the classes are every section's
+-- (once each), under the largest weekly cap — the same schedule the
+-- @\/schedule@ handler redeems against. 'Nothing' when the site has no
+-- redemption section. Callers let an owner page at the same path win.
+redeemPage :: SiteSpec -> Maybe PageSpec
+redeemPage site = case [(t, i, mw, ss, cs) | ScheduleClass t i mw ss cs <- allSectionsOf site] of
+  [] -> Nothing
+  sections@((title, intro, _, _, _) : _) ->
+    let heading = maybe "Redeem a ticket" id title
+        slots = nubBy ((==) `on` slotIdOf) [s | (_, _, _, ss, _) <- sections, s <- ss]
+     in Just
+          ( PageSpec redeemPath (heading <> " \x2014 " <> siteTitle site)
+              [ ScheduleClass (Just heading) intro (maximum [mw | (_, _, mw, _, _) <- sections]) slots
+                  (M.unions [cs | (_, _, _, _, cs) <- sections])
+              ]
+          )
 
 -- ---------------------------------------------------------------------------
 -- JSON helpers
@@ -474,7 +514,7 @@ sectionSpecToJSON spec = case spec of
       ]
   StripeCatalog title intro ->
     obj [tag' "stripeCatalog", optF "title" title jS, optF "intro" intro jS]
-  ScheduleClass title intro maxWeekly slots ->
+  ScheduleClass title intro maxWeekly slots _ ->
     obj
       [ tag' "scheduleClass"
       , optF "title" title jS
@@ -542,7 +582,7 @@ sectionSpecFromJSON v = do
     "scheduleClass" -> do
       slots <- decArrAt slotSpecFromJSON v "slots"
       let maxWeekly = maybe 0 (max 0 . round) (optDouble v "maxWeekly")
-      pure (ScheduleClass (optText v "title") (optText v "intro") maxWeekly slots)
+      pure (scheduleClass (optText v "title") (optText v "intro") maxWeekly slots)
     "upcomingClasses" -> do
       priceIds <- decArrAt jText v "priceIds"
       filters <- decArrAt (\f -> AreaFilter <$> reqText f "label" <*> reqText f "area") v "areaFilters"
