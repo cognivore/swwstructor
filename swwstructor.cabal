@@ -87,6 +87,9 @@ executable swwstructor-server
     Swwstructor.Server.InvitationArtwork
     Swwstructor.Server.InvitationView
     Swwstructor.Server.InvitationStripe
+    Swwstructor.Server.Insights
+    Swwstructor.Server.InsightsStore
+    Swwstructor.Server.InsightsView
   build-depends:
       base
     , HsYAML
@@ -183,6 +186,9 @@ test-suite payment-code-test
     Swwstructor.Server.InvitationArtwork
     Swwstructor.Server.InvitationView
     Swwstructor.Server.InvitationStripe
+    Swwstructor.Server.Insights
+    Swwstructor.Server.InsightsStore
+    Swwstructor.Server.InsightsView
   build-depends:
       base
     , HsYAML
@@ -261,6 +267,9 @@ test-suite direct-checkout-test
     Swwstructor.Server.InvitationArtwork
     Swwstructor.Server.InvitationView
     Swwstructor.Server.InvitationStripe
+    Swwstructor.Server.Insights
+    Swwstructor.Server.InsightsStore
+    Swwstructor.Server.InsightsView
   build-depends:
       base
     , HsYAML
@@ -322,3 +331,24 @@ test-suite invitation-artwork-test
     , process
     , swwstructor
     , text
+
+-- Visitor insights: the browser report parser, what is kept, and counting.
+test-suite insights-test
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test, app
+  main-is:          InsightsSpec.hs
+  default-language: GHC2021
+  other-modules:
+    Swwstructor.Server.Insights
+    Swwstructor.Server.InsightsStore
+  build-depends:
+      base
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , stickywebwm
+    , swwstructor
+    , text
+    , time

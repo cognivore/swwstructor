@@ -67,6 +67,7 @@ module Swwstructor.Server.Booking
   , releaseCheckoutHold
   , lookupCheckoutHold
   , listPendingCheckoutHolds
+  , listCheckoutHolds
   , bookingAvailability
   , occupiedSlotIds
   , setPreferredName
@@ -523,6 +524,12 @@ listPendingCheckoutHolds :: BookingStore -> IO [CheckoutHold]
 listPendingCheckoutHolds store = do
   BookingData _ _ _ holds _ <- readMVar (bsVar store)
   pure (filter activeHold holds)
+
+-- | Every checkout hold, whatever its state (for the admin's counts).
+listCheckoutHolds :: BookingStore -> IO [CheckoutHold]
+listCheckoutHolds store = do
+  BookingData _ _ _ holds _ <- readMVar (bsVar store)
+  pure holds
 
 -- | Hold places before making the external checkout call. The caller resolves
 -- the permitted price from the live catalogue and checks its booking cutoff;

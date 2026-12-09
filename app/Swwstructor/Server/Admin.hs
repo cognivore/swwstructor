@@ -13,6 +13,7 @@ module Swwstructor.Server.Admin
     adminLoginPage
   , adminDoc
   , topbar
+  , sectionSummary
   , dashboardPage
   , pageEditorPage
   , sectionFormPage
@@ -177,6 +178,7 @@ topbar =
       , elAttr "a" [("href", "/admin/checkouts")] (esc "Checkouts")
       , elAttr "a" [("href", "/admin/invitations")] (esc "Invitations")
       , elAttr "a" [("href", "/admin/venues")] (esc "Venues")
+      , elAttr "a" [("href", "/admin/insights")] (esc "Insights")
       , elAttr "span" [("class", "sp")] mempty
       , elAttr "a" [("href", "/"), ("target", "_blank")] (esc "View site \x2197")
       , elAttr "a" [("href", "/admin/logout")] (esc "Sign out")

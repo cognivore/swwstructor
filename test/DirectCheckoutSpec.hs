@@ -124,7 +124,7 @@ exercise dir = do
         , aeSecretFile = secretPath, aeMasterKey = master, aeSession = adminSession
         , aeAdminPassword = "fixture-password", aeManager = manager, aeSiteDir = dir, aeDataDir = dir
         , aeCatalog = catalog, aeSpentPow = spent, aeBookings = bookings, aePaymentCodes = payments
-        , aeBookingCtx = ctx, aeVenues = venues, aeAnalytics = Nothing
+        , aeBookingCtx = ctx, aeVenues = venues, aeAnalytics = Nothing, aeInsights = Nothing
         , aeDirectStripe = stripe, aeDatedCatalog = readIORef items
         , aeInvitationPrice = \tier -> pure (Right (InvitationPrice (case tier of Inv.Friend -> "price_friend"; Inv.Partner -> "price_partner"; Inv.Custom _ -> "prod_private") "Mochi class invitation"))
         , aeInvitationArtwork = artwork

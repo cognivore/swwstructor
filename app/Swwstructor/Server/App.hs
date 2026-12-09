@@ -42,7 +42,7 @@ import Data.Time.Format (formatTime, defaultTimeLocale)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Word (Word8)
 import Network.HTTP.Client (Manager)
-import Network.HTTP.Types.Status (Status, status200, status303, status400, status403, status404, status409, status500, status503)
+import Network.HTTP.Types.Status (Status, status200, status204, status303, status400, status403, status404, status409, status500, status503)
 import Network.Wai (rawPathInfo)
 import Network.Wai.Middleware.Autohead (autohead)
 import Network.Wai.Middleware.RequestSizeLimit
@@ -141,6 +141,7 @@ import Swwstructor.Server.Admin
 import Swwstructor.Block (fmtSlotDay, markdownPlain, AreaFilter (..), ClassOffer (..), ClassTicketOption (..), compassFromName)
 import Swwstructor.Server.Booking
   ( BookingStore
+  , listCheckoutHolds
   , RedeemError (AlreadyRedeemed, CodeNotFound, SlotFull, SlotUnknown, WeekFull)
   , Redemption (redSlotId, redName)
   , Ticket (tkCode, tkProduct, tkRedemption, tkPaymentRef, tkCancellation)
@@ -224,6 +225,9 @@ import Swwstructor.Server.DirectStripe
 import Swwstructor.Server.DirectBooking
   ( DirectBooking (..), CheckoutProgress (..), resumeCheckout, confirmPayment, applySession )
 import Swwstructor.Site (Analytics, messagePage, renderFullPage, renderStageWith, renderStaticPage, simplePage)
+import Swwstructor.Server.Insights (Rejection (ForeignOrigin), parseBeacon, siteRoutes, summarise)
+import Swwstructor.Server.InsightsStore (Ingest (..), InsightsStore, Refusal (..), loadDays, noteRefusal, recordSummary, refusalCounts)
+import Swwstructor.Server.InsightsView (InsightsState (..), bookingFacts, insightsPage, rangeDays, rangeFromParam)
 import Swwstructor.Templates (Section (secLayout), expandSection, renderSections, resolvedSection)
 import Swwstructor.Theme (Theme)
 import StickyWM
@@ -271,6 +275,9 @@ data AppEnv = AppEnv
   -- ^ the venue address book (admin-only; feeds venue announcements)
   , aeAnalytics :: !(Maybe Analytics)
   -- ^ the analytics tag public pages carry (deployment config, not content)
+  , aeInsights :: !(Maybe InsightsStore)
+  -- ^ where visitor-insight reports are kept; 'Nothing' when the deployment
+  -- has insights switched off (the endpoint then answers 404)
   , aeDirectStripe :: !DirectStripe
   , aeDatedCatalog :: !(IO (Either Text [CatalogItem]))
   -- ^ A fresh catalogue read for admission; a stale display cache cannot
@@ -413,7 +420,12 @@ swwApp env = do
                 pure . Just $
                   if rawPathInfo req == "/admin/upload"
                     then 64 * 1024 * 1024
-                    else 1024 * 1024
+                    else
+                      -- An insight report is small; the parser counts
+                      -- anything over its own limit as too large.
+                      if rawPathInfo req == "/insights"
+                        then 64 * 1024
+                        else 1024 * 1024
             )
             defaultRequestSizeLimitSettings
         )
@@ -477,6 +489,7 @@ swwApp env = do
   get "/booking/:code/calendar.ics" (handleBookingIcs env)
 
   post "/stripe/webhook" (handleWebhook env)
+  post "/insights" (handleInsightReport env)
 
   -- Admin: auth
   get "/admin/login" $ do
@@ -527,6 +540,7 @@ swwApp env = do
   post "/admin/reservation-emails/booking" (reservationEmailGate env (handleReservationEmailsBooking env))
   post "/admin/reservation-emails/account" (reservationEmailGate env (handleReservationEmailAccount env))
   get "/admin/venues" (adminGate env (handleVenues env Nothing))
+  get "/admin/insights" (adminGate env (handleInsightsPage env))
   post "/admin/venues/save" (adminGate env (handleVenueSave env))
   post "/admin/venues/delete" (adminGate env (handleVenueDelete env))
   post "/admin/secrets" (adminGate env (handleSaveSecrets env))
@@ -570,6 +584,56 @@ serveStage env path width overrides = do
 
 defaultVp :: Viewport
 defaultVp = Viewport 1180 900
+
+-- ---------------------------------------------------------------------------
+-- Visitor insights
+-- ---------------------------------------------------------------------------
+
+-- | A browser's report about one stretch of one page view. Answered without
+-- a body: the browser ignores it. Reports from another website's page are
+-- refused before parsing; everything refused is counted by reason.
+handleInsightReport :: AppEnv -> ActionM ()
+handleInsightReport env = case aeInsights env of
+  Nothing -> status status404
+  Just store -> do
+    setHeader "Cache-Control" "no-store"
+    ours <- sameOrigin env
+    if not ours
+      then refuse store (Refused ForeignOrigin) status403
+      else do
+        bytes <- BL.toStrict <$> body
+        site <- currentSiteResolved env
+        case parseBeacon (siteRoutes site) bytes of
+          Left why -> refuse store (Refused why) status400
+          Right summary -> do
+            today <- utctDay <$> liftIO getCurrentTime
+            outcome <- liftIO (recordSummary store today summary)
+            case outcome of
+              Recorded -> status status204
+              OverBudget -> refuse store OverDailyBudget status503
+              NotStored _ -> refuse store WriteFailed status503
+  where
+    refuse store why code = liftIO (noteRefusal store why) >> status code
+
+handleInsightsPage :: AppEnv -> ActionM ()
+handleInsightsPage env = do
+  setHeader "Cache-Control" "private, no-store"
+  range <- rangeFromParam . fmap TL.toStrict <$> queryParamMaybe "days"
+  today <- utctDay <$> liftIO getCurrentTime
+  site <- currentSiteResolved env
+  holds <- liftIO (listCheckoutHolds (aeBookings env))
+  tickets <- liftIO (listTickets (aeBookings env))
+  let from = addDays (1 - rangeDays range) today
+      facts = bookingFacts from today holds tickets
+  state <- case aeInsights env of
+    Nothing -> pure InsightsOff
+    Just store -> do
+      loaded <- liftIO (loadDays store from today)
+      refusals <- liftIO (refusalCounts store)
+      pure $ case loaded of
+        Left e -> InsightsUnreadable (T.pack (show e))
+        Right days -> InsightsReady (summarise (siteRoutes site) days) refusals
+  htmlOf (insightsPage (siteTheme site) site range from today facts state)
 
 -- ---------------------------------------------------------------------------
 -- Checkout

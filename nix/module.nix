@@ -160,6 +160,20 @@ let
             refreshed. null = load it from the URL at run time.
           '';
         };
+        insights = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            Record what visitors do on PUBLIC pages for the admin's Insights
+            page: which parts of each page hold attention, what people press,
+            clicks that do nothing, and where visits end. First-party and
+            anonymous by construction: no visitor ids, cookies, IP addresses,
+            browser details or typed values are kept, dates are by day, and
+            browsers sending Do Not Track or Global Privacy Control record
+            nothing. Records stay 90 days in `dataDir/insights`. Mention it
+            in the site's privacy notice before enabling it.
+          '';
+        };
         enableCaddy = lib.mkOption {
           type = lib.types.bool;
           default = true;
@@ -237,6 +251,9 @@ in
         }
         // lib.optionalAttrs (inst.booking.name != null) {
           SWW_BOOKING_NAME = inst.booking.name;
+        }
+        // lib.optionalAttrs inst.insights {
+          SWW_INSIGHTS = "on";
         }
         // lib.optionalAttrs (inst.analyticsScript != null) (
           {

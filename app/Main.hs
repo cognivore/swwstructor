@@ -89,7 +89,8 @@ import Swwstructor.Server.SecretStore
   , saveBundle
   )
 import Swwstructor.Server.Catalog (newCatalogCache, fetchCatalog)
-import Swwstructor.Site (Analytics (Analytics))
+import Swwstructor.Site (Analytics (..), Insights (..), Tracker (..))
+import Swwstructor.Server.InsightsStore (newInsightsStore)
 import Swwstructor.Server.Store (newSiteStore, readSite)
 
 main :: IO ()
@@ -107,6 +108,7 @@ main = do
   baseUrl <- readBaseUrl port
   stage <- readStage
   analytics <- readAnalytics baseUrl
+  insights <- readInsights
   let secretFile = dataDir </> "secrets.enc"
   createDirectoryIfMissing True dataDir
 
@@ -161,6 +163,9 @@ main = do
   bookings <- newBookingStore (dataDir </> "bookings.json")
   paymentCodes <- newPaymentCodeStore (dataDir </> "payment-codes.json")
   venues <- newVenueStore (dataDir </> "venues.json")
+  insightsStore <- case insights of
+    NoInsights -> pure Nothing
+    RecordInteractions -> Just <$> newInsightsStore (dataDir </> "insights")
   staff <- splitCsv . fromMaybe "" <$> lookupEnv "SWW_BOOKING_STAFF"
   calendarSetting <- lookupEnv "SWW_BOOKING_CALENDAR_ENABLED"
   calendarEnabled <- case calendarSetting of
@@ -218,7 +223,8 @@ main = do
           , aePaymentCodes = paymentCodes
           , aeBookingCtx = bookingCtx
           , aeVenues = venues
-          , aeAnalytics = analytics
+          , aeAnalytics = withInsights insights analytics
+          , aeInsights = insightsStore
           , aeDirectStripe = directStripe
           , aeDatedCatalog = freshCatalog
           , aeInvitationPrice = \tier -> fetchInvitationPrice mgr loadStripe tier (case tier of Friend -> friendPrice; Partner -> partnerPrice; Custom _ -> partnerPrice)
@@ -260,6 +266,25 @@ readBaseUrl port = do
   where
     stripTrailingSlash = reverse . dropWhile (== '/') . reverse
 
+-- | Whether public pages carry the first-party interaction recorder behind
+-- the admin's Insights page: @SWW_INSIGHTS=on@. Unset, empty or @off@ means
+-- no recorder and no endpoint; any other value stops startup, so a typo
+-- cannot silently switch recording on or off.
+readInsights :: IO Insights
+readInsights = do
+  v <- nonEmptyEnv <$> lookupEnv "SWW_INSIGHTS"
+  case v of
+    Nothing -> pure NoInsights
+    Just "off" -> pure NoInsights
+    Just "on" -> pure RecordInteractions
+    Just other -> do
+      putStrLn ("[swwstructor] FATAL: SWW_INSIGHTS must be \"on\" or \"off\", not " <> show other <> ".")
+      exitFailure
+
+withInsights :: Insights -> Maybe Analytics -> Maybe Analytics
+withInsights NoInsights a = a
+withInsights RecordInteractions a = Just ((fromMaybe (Analytics Nothing NoInsights) a) {anInsights = RecordInteractions})
+
 -- | The analytics tag public pages carry, if the deployment asked for one.
 -- @SWW_ANALYTICS_SRC@ is the tracker script (a self-hosted Plausible
 -- @plausible.js@, say); @SWW_ANALYTICS_DOMAIN@ is the name it reports as and
@@ -274,7 +299,7 @@ readAnalytics baseUrl = do
   inline <- maybe (pure Nothing) readTracker mfile
   pure $ do
     src <- msrc
-    pure (Analytics (T.pack src) (T.pack (fromMaybe (hostOf baseUrl) mdom)) inline)
+    pure (Analytics (Just (Tracker (T.pack src) (T.pack (fromMaybe (hostOf baseUrl) mdom)) inline)) NoInsights)
   where
     hostOf u = takeWhile (/= '/') $ case dropWhile (/= '/') u of
       ('/' : '/' : rest) -> rest
