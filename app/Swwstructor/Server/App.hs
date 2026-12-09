@@ -26,7 +26,8 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import Data.Maybe (fromMaybe, listToMaybe)
-import Data.List (sortOn, nub)
+import Data.Function (on)
+import Data.List (nub, nubBy, sortOn)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -295,8 +296,10 @@ currentSiteResolved env = do
   let visible = filter (slotIsUpcoming (aeBookingCtx env) now) slots
       decorate s = s {slotArea = venueLocation venues (slotArea s)}
       fill (StripeCatalog title intro) | not (null items) = catalogSection title intro items
+      -- 'visible' repeats a class listed by two schedule sections; a
+      -- section shows each of its own classes once
       fill (ScheduleClass title intro weekly ss) =
-        ScheduleClass title intro weekly [decorate s | s <- visible, slotIdOf s `elem` map slotIdOf ss]
+        ScheduleClass title intro weekly (nubBy ((==) `on` slotIdOf) [decorate s | s <- visible, slotIdOf s `elem` map slotIdOf ss])
       fill (UpcomingClasses title intro prices filters _) =
         UpcomingClasses title intro prices [f {afArea = venueLocation venues (afArea f)} | f <- filters]
           [ ClassOffer (decorate s) options (vnCompass =<< venueForArea venues (slotArea s))

@@ -194,6 +194,8 @@ exercise dir = do
     ("data-class-filter=\"0\"" `T.isInfixOf` textOf classesPage && "8 Slingsby Place" `T.isInfixOf` textOf classesPage)
   check "a class card shows its venue's compass point from the venue book"
     ("<span class=\"sww-sr\">Location: </span>central</span>" `T.isInfixOf` textOf classesPage && "sww-class-head-compass" `T.isInfixOf` textOf classesPage)
+  check "a class listed by two schedule sections gets one card on each page"
+    (T.count "class=\"sww-slotcard\"" (textOf classesPage) == 3)
   -- A hand-edited, unreadable compass point drops; the venue book survives.
   BS.writeFile (dir </> "venues-odd.json") "{\"venues\":[{\"id\":\"x\",\"name\":\"X\",\"address\":\"1 Road\",\"area\":\"X\",\"compass\":\"up\"}]}"
   oddBook <- listVenues =<< newVenueStore (dir </> "venues-odd.json")
