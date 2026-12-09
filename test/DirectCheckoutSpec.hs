@@ -33,6 +33,7 @@ import Swwstructor.Server.DirectStripe
 import Swwstructor.Server.CompensationStripe
 import qualified Swwstructor.Server.Invitation as Inv
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
+import Swwstructor.Server.GiftVoucher (parseVoucherTemplate)
 import Swwstructor.Server.InvitationStripe (InvitationPrice (..), validateInvitationPrice)
 import Swwstructor.Server.Notify (BookingCtx (..), siteSlots)
 import Swwstructor.Server.PaymentCodes (newPaymentCodeStore)
@@ -128,6 +129,7 @@ exercise dir = do
         , aeDirectStripe = stripe, aeDatedCatalog = readIORef items
         , aeInvitationPrice = \tier -> pure (Right (InvitationPrice (case tier of Inv.Friend -> "price_friend"; Inv.Partner -> "price_partner"; Inv.Custom _ -> "prod_private") "Mochi class invitation"))
         , aeInvitationArtwork = artwork
+        , aeGiftVoucher = Nothing
         , aeCompensation = CompensationStripe
             (\t ordinary -> do
               settled <- readIORef refunded
@@ -770,6 +772,89 @@ exercise dir = do
   checkout <- book student newClass single
   check "students can buy a place in the newly created class"
     (status checkout == 303 && maybe False (BS.isPrefixOf "https://checkout.stripe.com/") (lookup hLocation (simpleHeaders checkout)))
+  -- Gifts: a catalogue ticket bought through the same held checkout as a
+  -- booked class, landing on its printable voucher once Stripe confirms.
+  voucher <- either (fail . T.unpack) pure (parseVoucherTemplate "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"210mm\" height=\"148mm\"><text>{{for}}</text><text>{{from}}</text><text>{{note}}</text><text>{{code}}</text></svg>")
+  giftApp <- scottyApp (swwApp env {aeGiftVoucher = Just voucher})
+  let giftRequest method requestPath headers body = runSession (srequest (SRequest ((setPath defaultRequest requestPath) {requestMethod = method, requestHeaders = headers}) body)) giftApp
+      buy cookie item = giftRequest methodPost (TE.encodeUtf8 ("/buy/" <> ciPriceId item)) [("Cookie", cookie), (hContentType, "application/x-www-form-urlencoded")] ""
+      printVoucher code headers fields = giftRequest methodPost (path "/gift/" code "/voucher.pdf") ((hContentType, "application/x-www-form-urlencoded") : headers) (form fields)
+      giftPage code = giftRequest methodGet (path "/gift/" code "") [] ""
+      giftPayment code ident amount = rawEvent "payment_intent.succeeded" (JObj
+        [("id", JStr ident), ("status", JStr "succeeded"), ("amount_received", JNum amount), ("currency", JStr "gbp")
+        , ("metadata", JObj [("sww_code", JStr (T.unpack code)), ("sww_flow", JStr "gift")])])
+      ticketsWith code = filter ((== code) . tkCode) <$> listTickets bookings
+  noAttempt <- buy "" double
+  check "a gift purchase needs the page's signed attempt" (status noAttempt == 400)
+  buyer <- newCookie
+  let gift = codeOf buyer
+  bought <- buy buyer double
+  check "Buy opens Stripe's checkout" (status bought == 303 && maybe False (BS.isPrefixOf "https://checkout.stripe.com/") (lookup hLocation (simpleHeaders bought)))
+  pressedAgain <- buy buyer double
+  check "pressing Buy again reuses the same checkout"
+    (status pressedAgain == 303 && lookup hLocation (simpleHeaders pressedAgain) == lookup hLocation (simpleHeaders bought))
+  otherGift <- buy buyer single
+  check "a different gift waits for the open checkout" (status otherGift == 409)
+  giftCreates <- filter ((== Just gift) . lookup "metadata[sww_code]") <$> readIORef creates
+  giftParameters <- case giftCreates of
+    [one] -> pure one
+    _ -> fail "The gift checkout must be created exactly once."
+  check "the gift checkout sells the catalogue price itself"
+    (lookup "line_items[0][price]" giftParameters == Just "price_double" && lookup "line_items[0][quantity]" giftParameters == Just "1")
+  check "Stripe returns the buyer to the voucher page; cancelling returns to the checkout"
+    (lookup "success_url" giftParameters == Just ("https://okashi-school.com/gift/" <> gift) &&
+     lookup "cancel_url" giftParameters == Just ("https://okashi-school.com/checkout/" <> gift))
+  check "Stripe's receipt carries the voucher link and nothing else"
+    (lookup "payment_intent_data[description]" giftParameters == Just ("Fill in your gift voucher: https://okashi-school.com/gift/" <> gift))
+  check "the payment is marked as a gift for the webhook, with the product's places"
+    (lookup "payment_intent_data[metadata][sww_flow]" giftParameters == Just "gift" && lookup "payment_intent_data[metadata][sww_seats]" giftParameters == Just "2")
+  waiting <- giftPage gift
+  check "before payment the voucher page waits for Stripe"
+    (status waiting == 200 && "Confirming your purchase" `T.isInfixOf` textOf waiting && lookup "Refresh" (simpleHeaders waiting) == Just "5")
+  early <- printVoucher gift [] [("for", "Ann")]
+  check "no voucher prints before payment" (lookup hContentType (simpleHeaders early) /= Just "application/pdf" && "Confirming your purchase" `T.isInfixOf` textOf early)
+  atomicModifyIORef' sessions (\existing -> (M.adjust (\s -> s {dsState = SessionPaid "pi_gift_voucher" (price GBP 150)}) gift existing, ()))
+  landed <- giftPage gift
+  check "after payment the buyer lands on the voucher, its code filled in"
+    (status landed == 200 && all (`T.isInfixOf` textOf landed) ["<tspan data-slot=\"code\">" <> gift <> "</tspan>", "name=\"for\"", "name=\"from\"", "name=\"note\"", "Download PDF"])
+  check "the voucher page sends no referrer and carries no analytics"
+    (lookup "Referrer-Policy" (simpleHeaders landed) == Just "no-referrer" && not ("sendBeacon" `T.isInfixOf` textOf landed))
+  paidGifts <- ticketsWith gift
+  check "the gift is an ordinary two-person ticket for whoever holds the code"
+    (case paidGifts of [t] -> tkSeats t == "2" && tkRedemption t == Nothing && tkPaymentRef t == "pi_gift_voucher"; _ -> False)
+  lateWebhook <- signed (giftPayment gift "pi_gift_voucher" 15000)
+  afterWebhook <- ticketsWith gift
+  check "a later gift webhook is accepted without a second ticket" (status lateWebhook == 200 && length afterWebhook == 1)
+  checkoutAfter <- giftRequest methodGet (path "/checkout/" gift "") [] ""
+  check "the paid checkout continues to the voucher, not to a booking"
+    (status checkoutAfter == 303 && lookup hLocation (simpleHeaders checkoutAfter) == Just (path "/gift/" gift ""))
+  emoji <- printVoucher gift [] [("for", "Ann"), ("from", "Sam"), ("note", "Happy+birthday+%F0%9F%8E%82")]
+  check "a line the voucher cannot print is refused, keeping what was typed"
+    (status emoji == 400 && all (`T.isInfixOf` textOf emoji) ["cannot print", "value=\"Ann\"", "value=\"Sam\""])
+  foreignForm <- printVoucher gift [("Origin", "https://attacker.example")] [("for", "Ann")]
+  check "another website cannot use the voucher printer" (status foreignForm == 403)
+  printed <- printVoucher gift [("Origin", "null")] [("for", "Ann"), ("from", "Sam"), ("note", "")]
+  check "a filled voucher downloads as an A5 PDF, or explains why it could not"
+    (case status printed of
+      200 -> lookup hContentType (simpleHeaders printed) == Just "application/pdf" && "%PDF-" `BL.isPrefixOf` simpleBody printed
+        && lookup "Content-Disposition" (simpleHeaders printed) == Just (TE.encodeUtf8 ("attachment; filename=\"gift-voucher-" <> gift <> ".pdf\""))
+      500 -> "couldn't make the PDF" `T.isInfixOf` textOf printed && "value=\"Ann\"" `T.isInfixOf` textOf printed
+      _ -> False)
+  -- The webhook can also arrive first; the return page then finds the ticket.
+  secondBuyer <- newCookie
+  let secondGift = codeOf secondBuyer
+  _ <- buy secondBuyer single
+  earlyWebhook <- signed (giftPayment secondGift "pi_gift_first" 8000)
+  firstLanding <- giftPage secondGift
+  check "a gift confirmed by the webhook first lands on its voucher"
+    (status earlyWebhook == 200 && status firstLanding == 200 && ("<tspan data-slot=\"code\">" <> secondGift <> "</tspan>") `T.isInfixOf` textOf firstLanding)
+  redeemed <- request methodPost "/schedule" [(hContentType, "application/x-www-form-urlencoded")] (form [("code", secondGift), ("name", "Ann"), ("slot", slotIdOf later)])
+  usedGift <- giftPage secondGift
+  check "a gift already used for a class continues to its booking"
+    (status redeemed == 303 && status usedGift == 303 && lookup hLocation (simpleHeaders usedGift) == Just (path "/booking/" secondGift ""))
+  plainGift <- get (path "/gift/" secondGift "")
+  missing <- giftPage "ZZZZ-9999"
+  check "an unknown gift link is not found" (status missing == 404 && status plainGift == 303)
   parserChecks
   priceCatalogChecks
   invitationPriceChecks

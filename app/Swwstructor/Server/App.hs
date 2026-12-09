@@ -77,7 +77,7 @@ import Web.Scotty
   )
 
 import Swwstructor.Checkout
-  ( CheckoutItem (ItemAdHoc, ItemPrice)
+  ( CheckoutItem (ItemAdHoc)
   , CheckoutRequest (CheckoutRequest)
   , CheckoutSession (csUrl)
   , LineItem (liName)
@@ -119,7 +119,7 @@ import Swwstructor.Edit
   )
 import Swwstructor.Html (Html, elAttr, esc, htmlConcat, renderHtml)
 import Swwstructor.Media (contentTypeFor, isSafeMediaName)
-import Swwstructor.Money (Quantity (Quantity), Price (..), Cents (..), Currency (GBP), currencyCode, formatPrice)
+import Swwstructor.Money (Price (..), Cents (..), Currency (GBP), currencyCode, formatPrice)
 import Swwstructor.Plugins.Stripe (siteBuyRegistry)
 import Swwstructor.Plugins.StripeCatalog (CatalogItem (ciAvailability, ciName, ciPriceId, ciSeats, ciPrice), catalogSection, isPriceId)
 import Swwstructor.Server.Catalog (CatalogCache, getCatalog)
@@ -159,8 +159,8 @@ import Swwstructor.Server.Booking
   , queueTestEmail
   , queueMissingReservationEmails
   , retryReservationEmail
-  , CheckoutHold, HoldState (..), HoldError (HoldConflict, HoldSlotUnknown), CheckoutRequestVersion (..), chRequestVersion, chCode, checkoutSlot, chInvitation, chPriceId, chState, chCreatedAt, chExpiresAt, chSeats
-  , beginCheckoutHold, lookupCheckoutHold, bookingAvailability, holdErrorMessage
+  , CheckoutHold, HoldState (..), HoldError (HoldConflict, HoldSlotUnknown), CheckoutRequestVersion (..), CheckoutPurpose (..), checkoutPurpose, chRequestVersion, chCode, checkoutSlot, chInvitation, chPriceId, chProduct, chState, chCreatedAt, chExpiresAt, chSeats
+  , beginCheckoutHold, beginGiftCheckout, lookupCheckoutHold, bookingAvailability, holdErrorMessage
   , setPreferredName
   , listPendingCheckoutHolds
   , occupiedSlotIds
@@ -171,7 +171,8 @@ import qualified Swwstructor.Server.Invitation as Inv
 import Swwstructor.Server.CompensationStripe
 import Swwstructor.Server.InvitationStripe (InvitationPrice (..))
 import Swwstructor.Server.InvitationArtwork
-  ( ArtworkRenderer, ArtifactFormat (..), InvitationStyle (..), InvitationEventDetails (..), renderInvitationArtifact )
+  ( ArtworkError (ArtworkBusy), ArtworkRenderer, ArtifactFormat (..), InvitationStyle (..), InvitationEventDetails (..), renderInvitationArtifact, renderPrintPdf )
+import Swwstructor.Server.GiftVoucher (VoucherTemplate, fillVoucher, voucherPage, voucherProblemText, voucherSize, voucherWords)
 import Swwstructor.Server.InvitationView
   ( InvitationLanding (..), InvitationEvent (..), InvitationRow (..), InvitationDetail (..), InvitationSaleRow (..)
   , invitationLandingPage, invitationsPage, invitationDetailPage )
@@ -285,6 +286,11 @@ data AppEnv = AppEnv
   -- authorise a purchase. Replaceable in application tests.
   , aeInvitationPrice :: !(Inv.InvitationTier -> IO (Either Text InvitationPrice))
   , aeInvitationArtwork :: !ArtworkRenderer
+  -- ^ The single local SVG converter, shared by invitation cards and gift
+  -- vouchers.
+  , aeGiftVoucher :: !(Maybe VoucherTemplate)
+  -- ^ The printable gift voucher; 'Nothing' when the deployment has none, and
+  -- a paid gift then lands on its plain ticket page.
   , aeCompensation :: !CompensationStripe
   }
 
@@ -491,6 +497,8 @@ swwApp env = do
   get "/booking/:code" (handleBookingPage env)
   post "/booking/:code/name" (handlePreferredName env)
   get "/booking/:code/calendar.ics" (handleBookingIcs env)
+  get "/gift/:code" (handleGiftPage env)
+  post "/gift/:code/voucher.pdf" (handleGiftVoucher env)
 
   post "/stripe/webhook" (handleWebhook env)
   post "/insights" (handleInsightReport env)
@@ -759,7 +767,7 @@ runCheckout env hold = do
     Left (_ :: IOException) -> checkoutMessage env status503 "Your checkout needs a moment" "We couldn't save the checkout result. Your places remain protected while we check it. Use the same checkout to continue." (Just (chCode hold))
     Right (Left _) -> checkoutMessage env status503 "Your checkout needs a moment" "We couldn't confirm the payment service's response. Please return to this checkout shortly; you won't need to start another purchase." (Just (chCode hold))
     Right (Right (ReadyToPay (Url url))) -> status status303 >> setHeader "Location" (TL.fromStrict url)
-    Right (Right (BookingPaid ticket)) -> status status303 >> setHeader "Location" (TL.fromStrict ("/booking/" <> tkCode ticket))
+    Right (Right (BookingPaid ticket)) -> status status303 >> setHeader "Location" (TL.fromStrict (paidPath hold ticket))
     Right (Right CheckoutEnded) -> do
       liftIO (newTicketCode (aeBookings env)) >>= setBookingCookie env
       endedCheckoutMessage env hold status409
@@ -784,7 +792,7 @@ handleCheckoutPage env = do
     Just hold -> do
       result <- liftIO (tryStorage (resumeCheckout (directBooking env) hold))
       case result of
-        Right (Right (BookingPaid ticket)) -> status status303 >> setHeader "Location" (TL.fromStrict ("/booking/" <> tkCode ticket))
+        Right (Right (BookingPaid ticket)) -> status status303 >> setHeader "Location" (TL.fromStrict (paidPath hold ticket))
         Right (Right CheckoutEnded) -> do
           liftIO (newTicketCode (aeBookings env)) >>= setBookingCookie env
           endedCheckoutMessage env hold status200
@@ -792,12 +800,22 @@ handleCheckoutPage env = do
           site <- currentSite env
           setHeader "Cache-Control" "private, no-store"
           htmlOf (messagePage (siteTheme site) Nothing "Your checkout" $
-            para (maybe "Your transferable ticket for one person. Finish payment to receive your ticket, or cancel this checkout." (\s -> slotLabel s <> ". Finish checkout to confirm your place, or cancel to choose another date.") (checkoutSlot hold)) <>
+            para (case checkoutPurpose hold of
+              BookClass s -> slotLabel s <> ". Finish checkout to confirm your place, or cancel to choose another date."
+              ViaInvitation _ -> maybe "Your transferable ticket for one person. Finish payment to receive your ticket, or cancel this checkout." (\s -> slotLabel s <> ". Finish checkout to confirm your place, or cancel to choose another date.") (checkoutSlot hold)
+              BuyGift -> chProduct hold <> " as a gift. Finish payment to fill in your gift voucher, or cancel this checkout.") <>
             elAttr "p" [] (elAttr "a" [("href", url), ("class", "sww-buy")] (esc "Continue to payment")) <>
             elAttr "form" [("method", "post"), ("action", "/checkout/" <> code <> "/cancel")] (
               elAttr "input" [("type", "hidden"), ("name", "csrf"), ("value", checkoutActionToken env "cancel" code)] mempty <>
               elAttr "button" [("type", "submit"), ("class", "sww-buy sww-buy-off")] (esc "Cancel checkout")))
         _ -> checkoutMessage env status503 "Checking your checkout" "Your places remain protected while we confirm the payment service's response. Refresh this page shortly." (Just code)
+
+-- | Where a paid checkout continues: a gift to its voucher, anything else to
+-- its booking page.
+paidPath :: CheckoutHold -> Ticket -> Text
+paidPath hold ticket = case checkoutPurpose hold of
+  BuyGift -> "/gift/" <> tkCode ticket
+  _ -> "/booking/" <> tkCode ticket
 
 checkoutActionToken :: AppEnv -> Text -> Text -> Text
 checkoutActionToken env purpose code = hmacTokenHex (aeMasterKey env) (TE.encodeUtf8 ("booking-action:" <> purpose <> ":" <> code))
@@ -826,7 +844,7 @@ handleCheckoutCancel env = do
               destination <- checkoutReturnPath env hold
               status status303
               setHeader "Location" (TL.fromStrict destination)
-            Right (BookingPaid ticket) -> status status303 >> setHeader "Location" (TL.fromStrict ("/booking/" <> tkCode ticket))
+            Right (BookingPaid ticket) -> status status303 >> setHeader "Location" (TL.fromStrict (paidPath hold ticket))
             _ -> checkoutMessage env status503 "Cancellation is being checked" "We haven't confirmed cancellation yet. Your places remain held; return to this checkout shortly." (Just code)
         Just hold -> runCheckout env hold
         Nothing -> checkoutMessage env status404 "Checkout not found" "Please return to the class list." Nothing
@@ -856,65 +874,75 @@ handleBuy env = do
   pid <- captureParam "id"
   site <- currentSite env
   -- Resolve the target server-side: a content-defined product (inline
-  -- price_data) or a Stripe catalogue price id — but only one that actually
-  -- appears in the owner's own catalogue and is currently offered.
-  mItem <- case M.lookup pid (siteBuyRegistry site) of
-    Just li -> pure (Just (ItemAdHoc li))
+  -- price_data) is a payment-only purchase; a Stripe catalogue price is a
+  -- gift ticket, admitted against the live catalogue.
+  case M.lookup pid (siteBuyRegistry site) of
+    Just li -> buyPaymentOnly env site li
     Nothing
-      | isPriceId pid -> do
-          items <- liftIO (fetchCatalogFor env)
-          pure $
-            if pid `elem` [ciPriceId i | i <- items, ciAvailability i == OnSale]
-              then Just (ItemPrice pid (Quantity 1))
-              else Nothing
-      | otherwise -> pure Nothing
-  case mItem of
-    Nothing -> do
-      status status404
-      htmlOf (simplePage (siteTheme site) (aeAnalytics env) "Unknown item" "That item is not for sale.")
-    Just item -> do
-      bundle <- liftIO (loadBundle (aeSecretFile env) (aeMasterKey env))
-      case sbStripeSk bundle of
-        Nothing ->
-          htmlOf (simplePage (siteTheme site) (aeAnalytics env) "Checkout unavailable" "The shop owner has not connected Stripe yet.")
-        Just sk -> do
-          -- The ticket code is minted now and rides through Stripe with the
-          -- product's name and seat semantics as PaymentIntent metadata: the
-          -- payment-succeeded webhook turns it into a ticket without the
-          -- site ever reading who paid. The PaymentIntent description puts
-          -- the code on Stripe's receipt — how the student gets it.
-          (productName, seats) <- case item of
-            ItemAdHoc li -> pure (liName li, "1")
-            ItemPrice priceId _ -> do
-              items <- liftIO (fetchCatalogFor env)
-              pure $ case [i | i <- items, ciPriceId i == priceId] of
-                (i : _) -> (ciName i, ciSeats i)
-                [] -> (priceId, "1")
-          reference <- case item of
-            ItemPrice _ _ -> ClassCode <$> liftIO (newTicketCode (aeBookings env))
-            ItemAdHoc _ -> PaymentOnlyCode <$> liftIO (newPaymentCode (aePaymentCodes env))
-          -- Separate metadata keys preserve the distinction even if an older
-          -- server receives this webhook after a rollback.
-          let (code, fields, description) = case reference of
-                ClassCode c -> (c, [("sww_code", c), ("sww_seats", seats)], "Select the time for your class: " <> aeBaseUrl env <> bookingLink c <> " — " <> bcSiteName (aeBookingCtx env) <> " ticket " <> c)
-                PaymentOnlyCode c -> (c, [("sww_payment_code", c)], bcSiteName (aeBookingCtx env) <> " payment-only code " <> c <> ": not eligible for a lesson")
-              req =
-                CheckoutRequest
-                  (item :| [])
-                  (Url (aeBaseUrl env <> "/success?code=" <> code))
-                  (Url (aeBaseUrl env <> "/cancel"))
-                  ([("sww_product", productName)] <> fields)
-                  (Just description)
-          res <- liftIO (stripeCreate (aeManager env) sk req)
-          case res of
-            Right session -> do
-              let Url u = csUrl session
-              status status303
-              setHeader "Location" (TL.fromStrict u)
-            Left err -> do
-              liftIO (putStrLn ("[checkout error] " <> show err))
-              status status500
-              htmlOf (simplePage (siteTheme site) (aeAnalytics env) "Checkout error" "Something went wrong creating the checkout. Please try again.")
+      | isPriceId pid -> buyGift env pid
+      | otherwise -> do
+          status status404
+          htmlOf (simplePage (siteTheme site) (aeAnalytics env) "Unknown item" "That item is not for sale.")
+
+-- | A catalogue ticket bought as a gift goes through the same held checkout
+-- as a booked class: the browser's signed attempt makes a repeated press
+-- reuse one checkout, Stripe returns the buyer to the voucher page, and that
+-- page, the webhook or the reconciler confirms the payment with Stripe.
+buyGift :: AppEnv -> Text -> ActionM ()
+buyGift env priceId = do
+  originOk <- sameOrigin env
+  attempt <- bookingCookieCode env
+  if not originOk then status status403 >> text "Please buy from this website."
+  else case attempt of
+    Nothing -> checkoutMessage env status400 "Please try again" "Go back, reload the page and press the button again, so we can keep your purchase safe to retry." Nothing
+    Just code -> do
+      previous <- liftIO (lookupCheckoutHold (aeBookings env) code)
+      case previous of
+        Just hold
+          | checkoutPurpose hold == BuyGift && chPriceId hold == priceId -> runCheckout env hold
+          | otherwise -> checkoutMessage env status409 "You already have a checkout open" "Finish or cancel your previous checkout before starting another. This prevents two purchases by accident." (Just code)
+        Nothing -> do
+          catalog <- liftIO (aeDatedCatalog env)
+          case catalog of
+            Left _ -> checkoutMessage env status503 "Checkout is temporarily unavailable" "We couldn't check the current price. No payment was started. Please try again shortly." Nothing
+            Right items -> case [item | item <- items, ciPriceId item == priceId, ciAvailability item == OnSale] of
+              [] -> checkoutMessage env status404 "Not for sale" "That ticket is not currently offered." Nothing
+              item : _ -> do
+                now <- liftIO getCurrentTime
+                let expiry = floor (utcTimeToPOSIXSeconds now) + 1860
+                held <- liftIO (tryStorage (beginGiftCheckout (aeBookings env) code priceId (ciName item) (ciSeats item) (ciPrice item) expiry))
+                case held of
+                  Left _ -> checkoutMessage env status503 "We couldn't save your checkout" "No payment was started. Please try again shortly." Nothing
+                  Right (Left err) -> checkoutMessage env status409 "Please try again" (holdErrorMessage err) Nothing
+                  Right (Right hold) -> runCheckout env hold
+
+-- | A content-defined product: a plain payment whose code is printed on
+-- Stripe's receipt and recorded by the webhook. It is never a lesson.
+buyPaymentOnly :: AppEnv -> SiteSpec -> LineItem -> ActionM ()
+buyPaymentOnly env site li = do
+  bundle <- liftIO (loadBundle (aeSecretFile env) (aeMasterKey env))
+  case sbStripeSk bundle of
+    Nothing ->
+      htmlOf (simplePage (siteTheme site) (aeAnalytics env) "Checkout unavailable" "The shop owner has not connected Stripe yet.")
+    Just sk -> do
+      code <- liftIO (newPaymentCode (aePaymentCodes env))
+      let req =
+            CheckoutRequest
+              (ItemAdHoc li :| [])
+              (Url (aeBaseUrl env <> "/success?code=" <> code))
+              (Url (aeBaseUrl env <> "/cancel"))
+              [("sww_product", liName li), ("sww_payment_code", code)]
+              (Just (bcSiteName (aeBookingCtx env) <> " payment-only code " <> code <> ": not eligible for a lesson"))
+      res <- liftIO (stripeCreate (aeManager env) sk req)
+      case res of
+        Right session -> do
+          let Url u = csUrl session
+          status status303
+          setHeader "Location" (TL.fromStrict u)
+        Left err -> do
+          liftIO (putStrLn ("[checkout error] " <> show err))
+          status status500
+          htmlOf (simplePage (siteTheme site) (aeAnalytics env) "Checkout error" "Something went wrong creating the checkout. Please try again.")
 
 handleWebhook :: AppEnv -> ActionM ()
 handleWebhook env = do
@@ -1121,6 +1149,91 @@ reserveLesson env site code name slotId = do
 
 -- | A reservation's own page, reached by its code (the code is the only key
 -- the site has): the class, its venue address, and the calendar file to save.
+-- ---------------------------------------------------------------------------
+-- Gift voucher: fill in and print
+-- ---------------------------------------------------------------------------
+
+-- | Stripe returns a gift buyer here, and the receipt links here. Until the
+-- payment is confirmed the page asks Stripe and refreshes itself; then it
+-- shows the voucher to fill in. A gift already used for a class continues to
+-- its booking.
+handleGiftPage :: AppEnv -> ActionM ()
+handleGiftPage env = do
+  invitationHeaders
+  code <- captureParam "code"
+  paid <- paidGift env code
+  case paid of
+    Left respond -> respond
+    Right ticket -> do
+      site <- currentSite env
+      htmlOf $ case aeGiftVoucher env of
+        Nothing -> ticketPage (siteTheme site) Nothing ticket
+        Just template -> voucherPage (siteTheme site) (tkCode ticket) template ("", "", "") Nothing
+
+-- | The PDF for what the buyer wrote. Nothing they typed is kept or logged:
+-- it lives only in this request. Explicitly foreign form origins are refused;
+-- the page sends no referrer, so a same-site form may arrive as "null".
+handleGiftVoucher :: AppEnv -> ActionM ()
+handleGiftVoucher env = do
+  invitationHeaders
+  code <- captureParam "code"
+  originOk <- csrfFormOrigin env
+  paid <- if originOk then paidGift env code else pure (Left (status status403 >> text "Please download the voucher from its page."))
+  case (paid, aeGiftVoucher env) of
+    (Left respond, _) -> respond
+    (Right _, Nothing) -> status status404 >> text "This site has no printable voucher."
+    (Right ticket, Just template) -> do
+      typed <- (,,) <$> field "for" <*> field "from" <*> field "note"
+      site <- currentSite env
+      let (for, from, note) = typed
+          again response message = status response >> htmlOf (voucherPage (siteTheme site) (tkCode ticket) template typed (Just message))
+      case voucherWords for from note of
+        Left problem -> again status400 (voucherProblemText problem)
+        Right chosen -> do
+          rendered <- liftIO (renderPrintPdf (aeInvitationArtwork env) (voucherSize template) (fillVoucher template (tkCode ticket) chosen))
+          case rendered of
+            Right pdf -> do
+              setHeader "Content-Type" "application/pdf"
+              setHeader "Content-Disposition" (TL.fromStrict ("attachment; filename=\"gift-voucher-" <> tkCode ticket <> ".pdf\""))
+              raw (BL.fromStrict pdf)
+            Left ArtworkBusy -> again status503 "Many vouchers are being made right now. Please press Download PDF again."
+            Left err -> do
+              liftIO (putStrLn ("[gift voucher] PDF export failed: " <> show err))
+              again status500 "We couldn't make the PDF. Please try again."
+  where
+    field name = fromMaybe "" <$> formParamMaybe name
+
+-- | The ticket behind a gift link once its payment is confirmed, or the
+-- response to give instead: still confirming, checkout ended, cancelled,
+-- already booked, or unknown.
+paidGift :: AppEnv -> Text -> ActionM (Either (ActionM ()) Ticket)
+paidGift env code = do
+  pending <- liftIO (lookupCheckoutHold (aeBookings env) code)
+  waiting <- case pending of
+    Just hold | chState hold /= HoldReleased -> do
+      result <- liftIO (tryStorage (resumeCheckout (directBooking env) hold))
+      pure $ case result of
+        Right (Right BookingPaid{}) -> Nothing
+        Right (Right CheckoutEnded) -> Just (endedCheckoutMessage env hold status200)
+        _ -> Just $ do
+          setHeader "Refresh" "5"
+          checkoutMessage (env {aeAnalytics = Nothing}) status200 "Confirming your purchase" "We are checking your payment. This page updates automatically; you do not need to start another purchase." (Just code)
+    Just hold -> pure (Just (endedCheckoutMessage env hold status200))
+    Nothing -> pure Nothing
+  case waiting of
+    Just respond -> pure (Left respond)
+    Nothing -> do
+      tickets <- liftIO (listTickets (aeBookings env))
+      site <- currentSite env
+      pure $ case [t | t <- tickets, tkCode t == code] of
+        [t]
+          | tkCancellation t /= Attending -> Left (htmlOf (cancelledPage (siteTheme site) t))
+          | Just _ <- tkRedemption t -> Left (status status303 >> setHeader "Location" (TL.fromStrict ("/booking/" <> code)))
+          | otherwise -> Right t
+        _ -> Left $ do
+          status status404
+          htmlOf (simplePage (siteTheme site) Nothing "No such gift voucher" "That code was not recognised \x2014 check the link on your Stripe receipt.")
+
 handleBookingPage :: AppEnv -> ActionM ()
 handleBookingPage env = do
   invitationHeaders

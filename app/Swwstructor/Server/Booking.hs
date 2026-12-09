@@ -37,6 +37,8 @@ module Swwstructor.Server.Booking
   , takenFor
   , CheckoutHold
   , CheckoutTarget (..)
+  , CheckoutPurpose (..)
+  , checkoutPurpose
   , CheckoutRequestVersion (..)
   , HoldState (..)
   , HoldError (..)
@@ -55,6 +57,7 @@ module Swwstructor.Server.Booking
   , chRequestVersion
   , beginCheckoutHold
   , beginInvitationCheckout
+  , beginGiftCheckout
   , availableInvitationSlots
   , createInvitation
   , listInvitations
@@ -274,6 +277,21 @@ data CheckoutHold = CheckoutHold
 
 checkoutSlot :: CheckoutHold -> Maybe SlotSpec
 checkoutSlot h = case chTarget h of TransferableTicket -> Nothing; DatedClass slot -> Just slot
+
+-- | Why a checkout exists, decided once from the saved promise: a class
+-- booked from the site, a purchase through an invitation (for a class or
+-- for a ticket), or a gift ticket bought from the site's catalogue.
+data CheckoutPurpose
+  = BookClass !SlotSpec
+  | ViaInvitation !InvitationAttribution
+  | BuyGift
+  deriving (Eq, Show)
+
+checkoutPurpose :: CheckoutHold -> CheckoutPurpose
+checkoutPurpose h = case (chInvitation h, chTarget h) of
+  (Just attribution, _) -> ViaInvitation attribution
+  (Nothing, DatedClass slot) -> BookClass slot
+  (Nothing, TransferableTicket) -> BuyGift
 
 -- Attribution is held once on the immutable purchase promise. The ordinary
 -- ticket can subsequently be transferred/redeemed without changing its source.
@@ -580,6 +598,15 @@ beginInvitationCheckout store slots maxWeekly code token requestedSlot priceId p
                      let target = maybe TicketChoice (SlotChoice . slotIdOf) chosen
                       in admitCheckout now epoch slots maxWeekly code target priceId product' "1" (invitationPrice invitation) expiry (Just (attributionFor invitation)) old
 
+-- | Promise a gift: one catalogue ticket, redeemed later by whoever holds
+-- its code. It reserves no places, so it needs no class or capacity check;
+-- the caller resolves the price from the live catalogue.
+beginGiftCheckout :: BookingStore -> Text -> Text -> Text -> Text -> Price -> Integer -> IO (Either HoldError CheckoutHold)
+beginGiftCheckout store code priceId product' seats price' expiry = do
+  now <- iso8601Now
+  epoch <- floor <$> getPOSIXTime
+  modifyData store (admitCheckout now epoch [] 0 code TicketChoice priceId product' seats price' expiry Nothing)
+
 data TargetChoice = TicketChoice | SlotChoice !Text
 
 admitCheckout :: Text -> Integer -> [SlotSpec] -> Int -> Text -> TargetChoice -> Text -> Text -> Text -> Price -> Integer -> Maybe InvitationAttribution -> BookingData -> (BookingData, Either HoldError CheckoutHold)
@@ -714,7 +741,6 @@ checkedHoldFields version code target priceId product' seats price'@(Price (Cent
   | T.null (T.strip product') || T.length product' > 1000 = Left "the ticket name is empty or too long"
   | amount <= 0 = Left "a positive ticket price is required"
   | Just source <- attribution, seats /= "1" || price' /= iaPrice source || not (scopeMatches version target (iaScope source)) = Left "the invitation and checkout terms differ"
-  | TransferableTicket <- target, attribution == Nothing = Left "a transferable checkout requires an invitation"
   | DatedClass slot <- target, slotCap slot < 1 || slotCap slot > 1000 = Left "the class capacity must be between 1 and 1000"
   | DatedClass slot <- target, (parseTimeM True defaultTimeLocale "%F" (T.unpack (slotDate slot)) :: Maybe Day) == Nothing = Left "the class date is invalid"
   | DatedClass slot <- target, (parseTimeM True defaultTimeLocale "%R" (T.unpack (slotStart slot)) :: Maybe TimeOfDay) == Nothing = Left "the class start time is invalid"

@@ -19,6 +19,7 @@ import Data.Maybe (isNothing)
 import Swwstructor.Html
 import Swwstructor.Money (Price, formatPrice)
 import Swwstructor.Server.Admin (adminDoc, topbar)
+import Swwstructor.Server.InvitationArtwork (brandFontFaces)
 import Swwstructor.Theme (Theme (..), themeCss)
 
 data InvitationLanding = InvitationLanding
@@ -228,11 +229,8 @@ privateDoc title css body = rawHtml "<!DOCTYPE html>" <> elAttr "html" [("lang",
     ]) <> el "body" body)
 
 landingCss :: Text
-landingCss = T.unlines
-  [ "@font-face{font-family:'Cormorant Garamond';src:url('/fonts/okashi-cormorant-garamond-v1.ttf') format('truetype');font-weight:300 700;font-style:normal;font-display:swap}"
-  , "@font-face{font-family:Inter;src:url('/fonts/okashi-inter-v1.ttf') format('truetype');font-weight:100 900;font-style:normal;font-display:swap}"
-  , "@font-face{font-family:'Noto Serif JP';src:url('/fonts/okashi-noto-serif-jp-v1.ttf') format('truetype');font-weight:200 900;font-style:normal;font-display:swap}"
-  , ".invitation{max-width:680px;margin:0 auto;padding:36px 20px;min-height:100vh;display:grid;align-items:center}"
+landingCss = brandFontFaces <> T.unlines
+  [ ".invitation{max-width:680px;margin:0 auto;padding:36px 20px;min-height:100vh;display:grid;align-items:center}"
   , ".invitation a{color:var(--sww-accent)}"
   , ".invitation-card{text-align:center;border:1px solid var(--sww-accent);padding:44px 32px;background:var(--sww-bg);overflow-wrap:anywhere}"
   , ".invitation-brand{font:600 clamp(34px,6vw,48px)/1.1 var(--sww-mast);color:var(--sww-fg);text-decoration:none}"

@@ -187,7 +187,7 @@ isDatedPayment :: BS.ByteString -> Bool
 isDatedPayment raw = (eventObject raw >>= (\obj -> stringField (metadata obj) "sww_flow")) == Just "dated"
 
 managedFlow :: JSON -> Bool
-managedFlow obj = stringField (metadata obj) "sww_flow" `elem` [Just "dated", Just "invitation"]
+managedFlow obj = stringField (metadata obj) "sww_flow" `elem` [Just "dated", Just "invitation", Just "gift"]
 
 isManagedPayment :: BS.ByteString -> Bool
 isManagedPayment = maybe False managedFlow . eventObject

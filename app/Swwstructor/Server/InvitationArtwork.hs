@@ -1,11 +1,18 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | A local export boundary. Only our bounded SVG template reaches librsvg;
--- neither the invitation URL nor an owner-supplied file is fetched. qrencode
--- receives the secret URL on stdin and returns an independently parsed matrix.
+-- | A local export boundary. Only our bounded SVG documents reach librsvg:
+-- generated invitations and the operator's gift-voucher template, never a
+-- visitor's file or URL. qrencode receives the secret invitation URL on stdin
+-- and returns an independently parsed matrix.
 module Swwstructor.Server.InvitationArtwork
   ( ArtworkRenderer
   , ArtifactFormat (..)
+  , PrintSize
+  , printSize
+  , printWidth
+  , printHeight
+  , renderPrintPdf
+  , brandFontFaces
   , InvitationStyle (..)
   , InvitationEventDetails (..)
   , ArtworkError (..)
@@ -17,11 +24,12 @@ module Swwstructor.Server.InvitationArtwork
   , wrapInvitationName
   ) where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, putMVar, tryTakeMVar)
-import Control.Exception (IOException, finally, onException, try)
+import Control.Exception (IOException, finally, mask, onException, try)
 import qualified Data.ByteString as BS
 import Data.ByteString (ByteString)
-import Data.Char (GeneralCategory (..), generalCategory, isControl, isHexDigit, ord)
+import Data.Char (GeneralCategory (..), generalCategory, isControl, isDigit, isHexDigit, ord)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -84,6 +92,27 @@ parseQrMatrix encoded
     cell "  " = Right False
     cell _ = Left (ArtworkInvalidOutput "QR encoder returned an unknown module")
 
+-- | A printed page size in millimetres, as an SVG/CSS length ("210mm").
+-- Only plain decimal millimetres up to one metre are admitted, so the value
+-- reaches the converter's argument list unchanged and unambiguous.
+data PrintSize = PrintSize !Text !Text deriving (Eq, Show)
+
+printSize :: Text -> Text -> Maybe PrintSize
+printSize width height = PrintSize <$> millimetres width <*> millimetres height
+  where
+    millimetres value = do
+      number <- T.stripSuffix "mm" value
+      let (whole, fraction) = T.breakOn "." number
+      if not (T.null whole) && T.length whole <= 4 && T.all isDigit whole
+        && (T.null fraction || (T.length fraction >= 2 && T.length fraction <= 4 && T.all isDigit (T.drop 1 fraction)))
+        && between 1 999 (read (T.unpack whole) :: Int)
+        then Just value else Nothing
+    between lo hi n = n >= lo && n <= hi
+
+printWidth, printHeight :: PrintSize -> Text
+printWidth (PrintSize w _) = w
+printHeight (PrintSize _ h) = h
+
 -- | One export may run at a time; public request pressure cannot create an
 -- unbounded converter queue. All mutable file/process work lives here, while
 -- the presentation below is a pure value interpreter.
@@ -91,11 +120,11 @@ renderInvitationArtifact :: ArtworkRenderer -> ArtifactFormat -> InvitationStyle
 renderInvitationArtifact (ArtworkRenderer dir gate) format style theme name url ticketPrice event =
   case admissible of
     Left err -> pure (Left err)
-    Right () -> do
-      admitted <- tryTakeMVar gate
-      case admitted of
-        Nothing -> pure (Left ArtworkBusy)
-        Just () -> export `finally` putMVar gate ()
+    Right () -> exclusively gate 0 $ do
+      qr <- runTool "qrencode" ["-t", "ASCII", "-m", "0", "-l", "M", "-o", "-"] (T.unpack url)
+      case qr >>= parseQrMatrix . T.pack of
+        Left err -> pure (Left err)
+        Right matrix -> convertSvg dir format dimensions (invitationSvg style theme name ticketPrice event matrix)
   where
     admissible
       | T.null (T.strip name) || T.length name > 100 || T.any isControl name = Left (ArtworkInvalidInput "Inviter name must contain 1 to 100 visible characters")
@@ -103,25 +132,54 @@ renderInvitationArtifact (ArtworkRenderer dir gate) format style theme name url 
       | maybe False (\v -> invalidText 100 (ieDateLabel v) || invalidText 400 (ieLocation v)) event = Left (ArtworkInvalidInput "Event date and location must contain 1 to 100 and 1 to 400 visible characters respectively")
       | otherwise = Right ()
     invalidText limit value = T.null (T.strip value) || T.length value > limit || T.any isControl value
-    export = do
-      qr <- runTool "qrencode" ["-t", "ASCII", "-m", "0", "-l", "M", "-o", "-"] (T.unpack url)
-      case qr >>= parseQrMatrix . T.pack of
-        Left err -> pure (Left err)
-        Right matrix -> do
-          created <- try (createDirectoryIfMissing True dir >> openBinaryTempFile dir ".invitation-export")
-          case created of
-            Left (_ :: IOException) -> pure (Left (ArtworkFileFailure "Could not allocate a private invitation export file"))
-            Right (path, handle) -> do
-              let abandon = do
-                    _ <- try (hClose handle) :: IO (Either IOException ())
-                    _ <- try (removeFile path) :: IO (Either IOException ())
-                    pure ()
-              result <- (hClose handle >> renderTo path (invitationSvg style theme name ticketPrice event matrix)) `onException` abandon
-              cleaned <- try (removeFile path)
-              pure $ case cleaned of
-                Left (_ :: IOException) -> Left (ArtworkCleanupFailed (either Just (const Nothing) result))
-                Right () -> result
-    renderTo path svg = do
+    dimensions = case format of
+      ArtifactPng -> ["--width", "1575", "--height", "2220"]
+      ArtifactPdf -> pdfPage (PrintSize "105mm" "148mm")
+
+-- | One PDF page of exactly the given size from a trusted SVG document. A
+-- visitor waits up to ten seconds for a busy converter rather than being
+-- turned away by somebody else's download.
+renderPrintPdf :: ArtworkRenderer -> PrintSize -> Text -> IO (Either ArtworkError ByteString)
+renderPrintPdf (ArtworkRenderer dir gate) size svg = exclusively gate 40 (convertSvg dir ArtifactPdf (pdfPage size) svg)
+
+pdfPage :: PrintSize -> [String]
+pdfPage (PrintSize w h) = map T.unpack ["--width", w, "--height", h, "--page-width", w, "--page-height", h]
+
+-- | Hold the single export slot for one action. Admission retries every
+-- quarter second, at most the given number of times; masking ensures a slot
+-- once taken is always returned, even when the request is cancelled.
+exclusively :: MVar () -> Int -> IO (Either ArtworkError a) -> IO (Either ArtworkError a)
+exclusively gate retries action = mask $ \restore -> do
+  admitted <- acquire retries
+  case admitted of
+    Nothing -> pure (Left ArtworkBusy)
+    Just () -> restore action `finally` putMVar gate ()
+  where
+    acquire left = do
+      taken <- tryTakeMVar gate
+      case taken of
+        Nothing | left > 0 -> threadDelay 250000 >> acquire (left - 1 :: Int)
+        _ -> pure taken
+
+-- | The converter writes into a private temporary file, which is read back,
+-- checked against the requested format and always removed.
+convertSvg :: FilePath -> ArtifactFormat -> [String] -> Text -> IO (Either ArtworkError ByteString)
+convertSvg dir format dimensions svg = do
+  created <- try (createDirectoryIfMissing True dir >> openBinaryTempFile dir ".artwork-export")
+  case created of
+    Left (_ :: IOException) -> pure (Left (ArtworkFileFailure "Could not allocate a private export file"))
+    Right (path, handle) -> do
+      let abandon = do
+            _ <- try (hClose handle) :: IO (Either IOException ())
+            _ <- try (removeFile path) :: IO (Either IOException ())
+            pure ()
+      result <- (hClose handle >> renderTo path) `onException` abandon
+      cleaned <- try (removeFile path)
+      pure $ case cleaned of
+        Left (_ :: IOException) -> Left (ArtworkCleanupFailed (either Just (const Nothing) result))
+        Right () -> result
+  where
+    renderTo path = do
       converted <- runTool "rsvg-convert" (["--format", extension, "--output", path] <> dimensions) (T.unpack svg)
       case converted of
         Left err -> pure (Left err)
@@ -129,20 +187,26 @@ renderInvitationArtifact (ArtworkRenderer dir gate) format style theme name url 
           loaded <- try $ do
             size <- getFileSize path
             if size <= 0 || size > 16 * 1024 * 1024
-              then pure (Left (ArtworkInvalidOutput "Invitation export exceeded its 16 MiB output limit or was empty"))
+              then pure (Left (ArtworkInvalidOutput "Export exceeded its 16 MiB output limit or was empty"))
               else do
                 bytes <- BS.readFile path
                 pure $ if signature `BS.isPrefixOf` bytes
                   then Right bytes
                   else Left (ArtworkInvalidOutput "Converter output did not match the requested file format")
-          pure $ either (\(_ :: IOException) -> Left (ArtworkFileFailure "Could not read the completed invitation export")) id loaded
+          pure $ either (\(_ :: IOException) -> Left (ArtworkFileFailure "Could not read the completed export")) id loaded
     extension = case format of ArtifactPng -> "png"; ArtifactPdf -> "pdf"
-    dimensions = case format of
-      ArtifactPng -> ["--width", "1575", "--height", "2220"]
-      ArtifactPdf -> ["--width", "105mm", "--height", "148mm", "--page-width", "105mm", "--page-height", "148mm"]
     signature = case format of
       ArtifactPng -> BS.pack [137,80,78,71,13,10,26,10]
       ArtifactPdf -> "%PDF-"
+
+-- | The print fonts, served same-origin, for pages that preview printed
+-- artwork in the browser.
+brandFontFaces :: Text
+brandFontFaces = T.unlines
+  [ "@font-face{font-family:'Cormorant Garamond';src:url('/fonts/okashi-cormorant-garamond-v1.ttf') format('truetype');font-weight:300 700;font-style:normal;font-display:swap}"
+  , "@font-face{font-family:Inter;src:url('/fonts/okashi-inter-v1.ttf') format('truetype');font-weight:100 900;font-style:normal;font-display:swap}"
+  , "@font-face{font-family:'Noto Serif JP';src:url('/fonts/okashi-noto-serif-jp-v1.ttf') format('truetype');font-weight:200 900;font-style:normal;font-display:swap}"
+  ]
 
 -- The packaged tools have bounded output for our bounded inputs. readProcess
 -- owns/terminates its child on an async timeout; no shell interprets arguments.

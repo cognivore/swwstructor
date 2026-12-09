@@ -14,6 +14,8 @@ let
   };
   invitationFontConfig = pkgs.makeFontsConf { fontDirectories = [ invitationFonts ]; };
   invitationsEnabled = inst: inst.invitations.friendPriceId != null && inst.invitations.partnerPriceId != null;
+  # Invitation cards and gift vouchers share the local SVG converter and fonts.
+  artworkEnabled = inst: invitationsEnabled inst || inst.giftVoucher != null;
 
   instanceModule =
     { name, ... }:
@@ -174,6 +176,21 @@ let
             in the site's privacy notice before enabling it.
           '';
         };
+        giftVoucher = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = ''
+            SVG template of the printable gift voucher. A gift bought from the
+            site's catalogue then lands, after payment, on a page where the
+            buyer writes For, From and a message and downloads the voucher as
+            a PDF of the template's printed size; Stripe's receipt links to
+            the same page. The root <svg> declares width and height in
+            millimetres, and its text holds {{for}}, {{from}}, {{note}} and
+            {{code}}, each line designed to hold 36 average letters. Nothing
+            the buyer types is stored. null = a paid gift lands on its plain
+            ticket page.
+          '';
+        };
         enableCaddy = lib.mkOption {
           type = lib.types.bool;
           default = true;
@@ -216,7 +233,8 @@ in
         # age: secret decryption at start. imagemagick: HEIC -> JPEG for the
         # media library (iPhone uploads from browsers that cannot decode HEIC).
         path = [ pkgs.age pkgs.imagemagick ]
-          ++ lib.optionals (invitationsEnabled inst) [ pkgs.qrencode pkgs.librsvg ];
+          ++ lib.optionals (invitationsEnabled inst) [ pkgs.qrencode ]
+          ++ lib.optionals (artworkEnabled inst) [ pkgs.librsvg ];
         serviceConfig = {
           Restart = "always";
           RestartSec = 3;
@@ -239,9 +257,14 @@ in
         // lib.optionalAttrs (invitationsEnabled inst) {
           SWW_INVITATION_FRIEND_PRICE_ID = inst.invitations.friendPriceId;
           SWW_INVITATION_PARTNER_PRICE_ID = inst.invitations.partnerPriceId;
+        }
+        // lib.optionalAttrs (artworkEnabled inst) {
           FONTCONFIG_FILE = invitationFontConfig;
           PANGOCAIRO_BACKEND = "fc";
           XDG_CACHE_HOME = "${inst.dataDir}/.cache";
+        }
+        // lib.optionalAttrs (inst.giftVoucher != null) {
+          SWW_GIFT_VOUCHER = "${inst.giftVoucher}";
         }
         // lib.optionalAttrs (inst.booking.staff != [ ]) {
           SWW_BOOKING_STAFF = lib.concatStringsSep "," inst.booking.staff;

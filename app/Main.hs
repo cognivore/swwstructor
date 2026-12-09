@@ -40,7 +40,8 @@
 --     invites + Gmail booking mail), same store-wins rule as the Stripe keys
 module Main (main) where
 
-import Control.Exception (SomeException, try)
+import Control.Exception (IOException, SomeException, try)
+import qualified Data.ByteString as BS
 import Control.Monad (when)
 import Data.IORef (newIORef)
 import qualified Data.Map.Strict as M
@@ -70,6 +71,7 @@ import Swwstructor.Server.CompensationStripe (liveCompensationStripe)
 import Swwstructor.Server.Invitation (InvitationTier (..))
 import Swwstructor.Server.InvitationStripe (fetchInvitationPrice)
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
+import Swwstructor.Server.GiftVoucher (VoucherTemplate, parseVoucherTemplate)
 import Swwstructor.Server.SecretStore
   ( MasterKey
   , SecretBundle
@@ -183,6 +185,7 @@ main = do
   friendPrice <- fmap T.pack . nonEmptyEnv <$> lookupEnv "SWW_INVITATION_FRIEND_PRICE_ID"
   partnerPrice <- fmap T.pack . nonEmptyEnv <$> lookupEnv "SWW_INVITATION_PARTNER_PRICE_ID"
   artwork <- newArtworkRenderer (dataDir </> "invitation-artwork")
+  giftVoucher <- readGiftVoucher
   let bookingCtx =
         BookingCtx
           { bcManager = mgr
@@ -229,6 +232,7 @@ main = do
           , aeDatedCatalog = freshCatalog
           , aeInvitationPrice = \tier -> fetchInvitationPrice mgr loadStripe tier (case tier of Friend -> friendPrice; Partner -> partnerPrice; Custom _ -> partnerPrice)
           , aeInvitationArtwork = artwork
+          , aeGiftVoucher = giftVoucher
           , aeCompensation = liveCompensationStripe mgr loadStripe (T.pack baseUrl)
           }
 
@@ -280,6 +284,28 @@ readInsights = do
     Just other -> do
       putStrLn ("[swwstructor] FATAL: SWW_INSIGHTS must be \"on\" or \"off\", not " <> show other <> ".")
       exitFailure
+
+-- | The printable gift voucher: @SWW_GIFT_VOUCHER@ names its SVG template.
+-- Unset means gifts land on their plain ticket page. A template that cannot
+-- be read or does not meet the contract stops startup with the reason.
+readGiftVoucher :: IO (Maybe VoucherTemplate)
+readGiftVoucher = do
+  path <- nonEmptyEnv <$> lookupEnv "SWW_GIFT_VOUCHER"
+  case path of
+    Nothing -> pure Nothing
+    Just file -> do
+      loaded <- try (BS.readFile file)
+      case loaded of
+        Left (err :: IOException) -> do
+          putStrLn ("[swwstructor] FATAL: SWW_GIFT_VOUCHER " <> file <> " cannot be read: " <> show err)
+          exitFailure
+        Right bytes -> case parseVoucherTemplate bytes of
+          Left why -> do
+            putStrLn ("[swwstructor] FATAL: SWW_GIFT_VOUCHER " <> file <> ": " <> T.unpack why <> ".")
+            exitFailure
+          Right template -> do
+            putStrLn ("[swwstructor] gift vouchers print from " <> file)
+            pure (Just template)
 
 withInsights :: Insights -> Maybe Analytics -> Maybe Analytics
 withInsights NoInsights a = a

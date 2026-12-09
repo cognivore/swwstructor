@@ -150,6 +150,24 @@ Checkout session, and `303`-redirects to `checkout.stripe.com`. The webhook fail
 and the admin session token is master-key-HMAC'd, constant-time-compared, and
 revoked on logout.
 
+**Gifts and printable vouchers.** A buy button for a Stripe catalogue price
+buys a gift: a transferable ticket, held and confirmed exactly like a booked
+class (`/buy/:id` → held checkout → Stripe → `/gift/:code`). The return page,
+the webhook and the minute reconciler each confirm the payment with Stripe, and
+Stripe's receipt carries the same `/gift/:code` link. With the instance's
+`giftVoucher` option set to an SVG template, that page shows the voucher, lets
+the buyer write *For*, *From* and a message, and returns a PDF of the
+template's printed size. What the buyer writes is never stored. The template's
+root `<svg>` declares its width and height in millimetres and its text holds
+`{{for}}`, `{{from}}`, `{{note}}` and `{{code}}`; each line is designed to
+hold 36 average letters and shrinks to fit up to twice that. Content-defined
+products keep the plain payment flow above. A gift checkout is saved as a
+transferable hold without an invitation, which earlier engines refuse to load:
+once one exists, roll back only to a build that understands it.
+
+*AI-assisted update (the gifts paragraph above): model claude-opus-5-5;
+reasoning effort unavailable (not exposed by the harness).*
+
 The per-instance **master key** (the one operator secret) is supplied at boot via
 `SWW_MASTER_KEY` (age-decrypted by the NixOS unit). Everything else is
 owner-entered.

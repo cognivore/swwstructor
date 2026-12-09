@@ -21,8 +21,8 @@ import Swwstructor.Money (Quantity (Quantity), Price (..), Cents (..))
 import Swwstructor.Server.Invitation
   ( InvitationTier (..), tierName, iaInvitationId, iaTier, iaReferralFee, invitationIdText )
 import Swwstructor.Server.Booking
-  ( BookingStore, CheckoutHold, HoldState (..), CheckoutRequestVersion (..), Ticket, HoldError
-  , chCode, checkoutSlot, chInvitation, chPriceId, chProduct, chSeats, chPrice, chExpiresAt, chState, chRequestVersion
+  ( BookingStore, CheckoutHold, HoldState (..), CheckoutRequestVersion (..), CheckoutPurpose (..), Ticket, HoldError
+  , checkoutPurpose, chCode, checkoutSlot, chInvitation, chPriceId, chProduct, chSeats, chPrice, chExpiresAt, chState, chRequestVersion
   , attachCheckoutSession, confirmCheckoutHold, releaseCheckoutHold
   , listPendingCheckoutHolds, holdErrorMessage
   )
@@ -46,9 +46,25 @@ data CheckoutProgress
 -- The persisted request version keeps the exact form of uncertain attempts.
 -- Stripe requires identical parameters when a creation is retried.
 requestFor :: DirectBooking -> CheckoutHold -> DirectRequest
-requestFor ctx hold = case (chInvitation hold, checkoutSlot hold) of
-  (Nothing, Just slot) -> legacyRequestFor ctx hold slot
-  _ -> invitationRequestFor ctx hold
+requestFor ctx hold = case checkoutPurpose hold of
+  BookClass slot -> legacyRequestFor ctx hold slot
+  ViaInvitation _ -> invitationRequestFor ctx hold
+  BuyGift -> giftRequestFor ctx hold
+
+-- | A gift is the catalogue product itself, so Stripe shows its own name and
+-- photo. Payment returns the buyer to the voucher page; Stripe's receipt
+-- carries the same link, so the voucher can be filled in later.
+giftRequestFor :: DirectBooking -> CheckoutHold -> DirectRequest
+giftRequestFor ctx hold =
+  let code = chCode hold
+      voucher = dbBaseUrl ctx <> "/gift/" <> code
+      request = CheckoutRequest
+        (ItemPrice (chPriceId hold) (Quantity 1) :| [])
+        (Url voucher)
+        (Url (dbBaseUrl ctx <> "/checkout/" <> code))
+        [("sww_code", code), ("sww_flow", "gift"), ("sww_product", chProduct hold), ("sww_seats", chSeats hold), ("sww_price_id", chPriceId hold)]
+        (Just ("Fill in your gift voucher: " <> voucher))
+  in DirectRequest request code (chExpiresAt hold) "After payment, fill in and print your gift voucher."
 
 -- Preserve the previous form for version-one dated holds, including Creating
 -- holds which may already have reached Stripe before a restart.
@@ -81,7 +97,7 @@ invitationRequestFor ctx hold =
         (\slot -> "Your class: " <> slotDate slot <> (if legacy then " " else " at ") <> slotStart slot <> "–" <> slotEnd slot <> (if legacy then " · " else ", ") <> slotArea slot <> ". Your place is reserved when payment succeeds.")
         (checkoutSlot hold)
       attribution = case chInvitation hold of
-        Nothing -> [] -- the store rejects this invalid target/attribution pair
+        Nothing -> [] -- unreachable: requestFor sends unattributed holds elsewhere
         Just invite ->
           let Price (Cents fee) _ = iaReferralFee invite
           in [("sww_invitation_id", invitationIdText (iaInvitationId invite))
