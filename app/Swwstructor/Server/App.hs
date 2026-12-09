@@ -172,8 +172,9 @@ import Swwstructor.Server.CompensationStripe
 import Swwstructor.Server.InvitationStripe (InvitationPrice (..), TestGiftPrice (..))
 import Swwstructor.Server.GiftTestLink (Spend (..), TestLinks, currentTestToken, spendTestToken)
 import Swwstructor.Server.InvitationArtwork
-  ( ArtworkError (ArtworkBusy), ArtworkRenderer, ArtifactFormat (..), InvitationStyle (..), InvitationEventDetails (..), renderInvitationArtifact, renderPrintPdf )
-import Swwstructor.Server.GiftVoucher (VoucherTemplate, fillVoucher, voucherPage, voucherProblemText, voucherSize, voucherWords)
+  ( ArtworkError (ArtworkBusy), ArtworkRenderer, ArtifactFormat (..), InvitationStyle (..), InvitationEventDetails (..), renderInvitationArtifact, renderPrintPdf, encodeQr, qrUnitPath )
+import Swwstructor.Server.GiftVoucher (VoucherTemplate, fillVoucher, voucherNeedsQr, voucherPage, voucherProblemText, voucherSize, voucherWords)
+import Swwstructor.Server.VoucherDownloads (VoucherDownloads, fetchDownload, keepDownload)
 import Swwstructor.Server.InvitationView
   ( InvitationLanding (..), InvitationEvent (..), InvitationRow (..), InvitationDetail (..), InvitationSaleRow (..)
   , invitationLandingPage, invitationsPage, invitationDetailPage )
@@ -292,6 +293,8 @@ data AppEnv = AppEnv
   , aeGiftVoucher :: !(Maybe VoucherTemplate)
   -- ^ The printable gift voucher; 'Nothing' when the deployment has none, and
   -- a paid gift then lands on its plain ticket page.
+  , aeVoucherDownloads :: !VoucherDownloads
+  -- ^ finished voucher PDFs, kept in memory for an hour behind random links
   , aeGiftTestLinks :: !(Maybe TestLinks)
   -- ^ The owner's rotating secret link to a £1 test of the gift checkout;
   -- 'Nothing' when no test price is configured.
@@ -507,6 +510,7 @@ swwApp env = do
   get "/gift-test/:token" (handleGiftTest env)
   post "/gift-test/:token" (handleGiftTestCheckout env)
   post "/gift/:code/voucher.pdf" (handleGiftVoucher env)
+  get "/gift/:code/voucher/:token/:file" (handleVoucherDownload env)
 
   post "/stripe/webhook" (handleWebhook env)
   post "/insights" (handleInsightReport env)
@@ -1177,13 +1181,19 @@ handleGiftPage env = do
     Left respond -> respond
     Right ticket -> do
       site <- currentSite env
-      htmlOf $ case aeGiftVoucher env of
-        Nothing -> ticketPage (siteTheme site) Nothing ticket
-        Just template -> voucherPage (siteTheme site) (tkCode ticket) template ("", "", "") Nothing
+      case aeGiftVoucher env of
+        Nothing -> htmlOf (ticketPage (siteTheme site) Nothing ticket)
+        Just template -> do
+          -- The preview draws without its QR if the encoder is unavailable;
+          -- the PDF never does.
+          qr <- liftIO (voucherQr env template (tkCode ticket))
+          htmlOf (voucherPage (siteTheme site) (tkCode ticket) template (either (const Nothing) id qr) ("", "", "") Nothing)
 
--- | The PDF for what the buyer wrote. Nothing they typed is kept or logged:
--- it lives only in this request. Explicitly foreign form origins are refused;
--- the page sends no referrer, so a same-site form may arrive as "null".
+-- | Make the PDF for what the buyer wrote, keep it for an hour and send the
+-- browser to its download address. What they typed is in this request and
+-- inside that PDF only: never stored on disk, never in an address or a log.
+-- Explicitly foreign form origins are refused; the page sends no referrer,
+-- so a same-site form may arrive as "null".
 handleGiftVoucher :: AppEnv -> ActionM ()
 handleGiftVoucher env = do
   invitationHeaders
@@ -1196,23 +1206,67 @@ handleGiftVoucher env = do
     (Right ticket, Just template) -> do
       typed <- (,,) <$> field "for" <*> field "from" <*> field "note"
       site <- currentSite env
+      qr <- liftIO (voucherQr env template (tkCode ticket))
       let (for, from, note) = typed
-          again response message = status response >> htmlOf (voucherPage (siteTheme site) (tkCode ticket) template typed (Just message))
-      case voucherWords for from note of
-        Left problem -> again status400 (voucherProblemText problem)
-        Right chosen -> do
-          rendered <- liftIO (renderPrintPdf (aeInvitationArtwork env) (voucherSize template) (fillVoucher template (tkCode ticket) chosen))
+          again response message = status response >> htmlOf (voucherPage (siteTheme site) (tkCode ticket) template (either (const Nothing) id qr) typed (Just message))
+      case (voucherWords for from note, qr) of
+        (Left problem, _) -> again status400 (voucherProblemText problem)
+        (Right _, Left err) -> do
+          liftIO (putStrLn ("[gift voucher] QR code failed: " <> show err))
+          again status500 "We couldn't make the voucher's QR code. Please try again."
+        (Right chosen, Right drawn) -> do
+          rendered <- liftIO (renderPrintPdf (aeInvitationArtwork env) (voucherSize template) (fillVoucher template (tkCode ticket) drawn chosen))
           case rendered of
             Right pdf -> do
-              setHeader "Content-Type" "application/pdf"
-              setHeader "Content-Disposition" (TL.fromStrict ("attachment; filename=\"gift-voucher-" <> tkCode ticket <> ".pdf\""))
-              raw (BL.fromStrict pdf)
+              now <- liftIO getCurrentTime
+              token <- liftIO (keepDownload (aeVoucherDownloads env) now (tkCode ticket) pdf)
+              status status303
+              setHeader "Location" (TL.fromStrict (voucherDownloadPath (tkCode ticket) token))
             Left ArtworkBusy -> again status503 "Many vouchers are being made right now. Please press Download PDF again."
             Left err -> do
               liftIO (putStrLn ("[gift voucher] PDF export failed: " <> show err))
               again status500 "We couldn't make the PDF. Please try again."
   where
     field name = fromMaybe "" <$> formParamMaybe name
+
+-- | The kept PDF, as often as the browser asks within the hour: saving or
+-- sharing on a phone fetches it again.
+handleVoucherDownload :: AppEnv -> ActionM ()
+handleVoucherDownload env = do
+  invitationHeaders
+  code <- captureParam "code"
+  token <- captureParam "token"
+  requested <- captureParam "file"
+  now <- liftIO getCurrentTime
+  kept <- if requested == voucherFileName code then liftIO (fetchDownload (aeVoucherDownloads env) now code token) else pure Nothing
+  case kept of
+    Just pdf -> do
+      setHeader "Content-Type" "application/pdf"
+      setHeader "Content-Disposition" (TL.fromStrict ("attachment; filename=\"" <> voucherFileName code <> "\""))
+      raw (BL.fromStrict pdf)
+    Nothing -> do
+      site <- currentSite env
+      status status404
+      htmlOf (messagePage (siteTheme site) Nothing "This download has expired" $
+        para "Downloads last an hour. Open your voucher again and press Download PDF." <>
+        elAttr "p" [] (elAttr "a" [("href", "/gift/" <> code), ("class", "sww-buy")] (esc "Open my voucher")))
+
+voucherFileName :: Text -> Text
+voucherFileName code = "gift-voucher-" <> code <> ".pdf"
+
+voucherDownloadPath :: Text -> Text -> Text
+voucherDownloadPath code token = "/gift/" <> code <> "/voucher/" <> token <> "/" <> voucherFileName code
+
+-- | The voucher's own QR, when its template prints one: the site's
+-- redemption page with this code filled in. The code rides in the fragment,
+-- which browsers never send, so it reaches no server log.
+voucherQr :: AppEnv -> VoucherTemplate -> Text -> IO (Either Text (Maybe Text))
+voucherQr env template code
+  | not (voucherNeedsQr template) = pure (Right Nothing)
+  | otherwise = either (Left . T.pack . show) (Right . Just . qrUnitPath) <$> encodeQr (redeemUrl env code)
+
+redeemUrl :: AppEnv -> Text -> Text
+redeemUrl env code = aeBaseUrl env <> "/redeem#booking=" <> code
 
 -- | The owner's secret link to a £1 test of the gift checkout. Opening it
 -- continues straight to payment; the page only exists so that link previews

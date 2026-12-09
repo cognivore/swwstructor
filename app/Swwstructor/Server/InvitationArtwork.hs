@@ -20,6 +20,8 @@ module Swwstructor.Server.InvitationArtwork
   , renderInvitationArtifact
   , QrMatrix
   , parseQrMatrix
+  , encodeQr
+  , qrUnitPath
   , invitationSvg
   , wrapInvitationName
   ) where
@@ -42,6 +44,7 @@ import System.IO (hClose, openBinaryTempFile)
 import System.IO.Error (isDoesNotExistError)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
+import Numeric (showFFloat)
 
 data ArtifactFormat = ArtifactPng | ArtifactPdf deriving (Eq, Show)
 
@@ -112,6 +115,31 @@ printSize width height = PrintSize <$> millimetres width <*> millimetres height
 printWidth, printHeight :: PrintSize -> Text
 printWidth (PrintSize w _) = w
 printHeight (PrintSize _ h) = h
+
+-- | Encode a URL as a QR matrix (level M, no quiet zone). The URL goes to
+-- qrencode on stdin, never as an argument.
+encodeQr :: Text -> IO (Either ArtworkError QrMatrix)
+encodeQr url
+  | BS.length (TE.encodeUtf8 url) > 1024 || T.any isControl url = pure (Left (ArtworkInvalidInput "QR content must be at most 1024 bytes without control characters"))
+  | otherwise = do
+      qr <- runTool "qrencode" ["-t", "ASCII", "-m", "0", "-l", "M", "-o", "-"] (T.unpack url)
+      pure (qr >>= parseQrMatrix . T.pack)
+
+-- | The dark modules as one path filling the unit square, a horizontal run of
+-- modules per rectangle. Edges are written from the same fractions, so
+-- neighbouring rectangles meet exactly; the quiet zone is the caller's.
+qrUnitPath :: QrMatrix -> Text
+qrUnitPath (QrMatrix rows) = T.concat
+  [ "M" <> at c0 <> " " <> at r <> "H" <> at c1 <> "V" <> at (r + 1) <> "H" <> at c0 <> "Z"
+  | (r, row) <- zip [0 :: Int ..] rows
+  , (c0, c1) <- runs 0 row ]
+  where
+    side = length rows
+    at i = T.pack (showFFloat (Just 5) (fromIntegral i / fromIntegral side :: Double) "")
+    runs _ [] = []
+    runs i cells@(dark : _)
+      | dark = let len = length (takeWhile id cells) in (i, i + len) : runs (i + len) (drop len cells)
+      | otherwise = let len = length (takeWhile not cells) in runs (i + len) (drop len cells)
 
 -- | One export may run at a time; public request pressure cannot create an
 -- unbounded converter queue. All mutable file/process work lives here, while

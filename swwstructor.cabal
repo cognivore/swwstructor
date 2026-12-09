@@ -87,6 +87,7 @@ executable swwstructor-server
     Swwstructor.Server.InvitationArtwork
     Swwstructor.Server.GiftVoucher
     Swwstructor.Server.GiftTestLink
+    Swwstructor.Server.VoucherDownloads
     Swwstructor.Server.InvitationView
     Swwstructor.Server.InvitationStripe
     Swwstructor.Server.Insights
@@ -189,6 +190,7 @@ test-suite payment-code-test
     Swwstructor.Server.InvitationArtwork
     Swwstructor.Server.GiftVoucher
     Swwstructor.Server.GiftTestLink
+    Swwstructor.Server.VoucherDownloads
     Swwstructor.Server.InvitationView
     Swwstructor.Server.InvitationStripe
     Swwstructor.Server.Insights
@@ -274,6 +276,7 @@ test-suite direct-checkout-test
     Swwstructor.Server.InvitationArtwork
     Swwstructor.Server.GiftVoucher
     Swwstructor.Server.GiftTestLink
+    Swwstructor.Server.VoucherDownloads
     Swwstructor.Server.InvitationView
     Swwstructor.Server.InvitationStripe
     Swwstructor.Server.Insights

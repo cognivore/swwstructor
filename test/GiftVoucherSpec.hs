@@ -8,7 +8,7 @@ import Data.Either (isLeft, isRight)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Swwstructor.Server.GiftVoucher
-import Swwstructor.Server.InvitationArtwork (newArtworkRenderer, printHeight, printWidth, renderPrintPdf)
+import Swwstructor.Server.InvitationArtwork (encodeQr, newArtworkRenderer, parseQrMatrix, printHeight, printWidth, qrUnitPath, renderPrintPdf)
 import System.Environment (getArgs)
 import System.Exit (die)
 import System.FilePath (takeDirectory, (</>))
@@ -32,12 +32,12 @@ main = do
   check "The printed size comes from the root element"
     (printWidth (voucherSize parsed) == "210mm" && printHeight (voucherSize parsed) == "148mm")
   check "Whitespace collapses and every line may stay empty"
-    (fmap (\w -> fillVoucher parsed "K7Q2-M4XW" w) (voucherWords "  Ann \t Lee " "" "")
+    (fmap (\w -> fillVoucher parsed "K7Q2-M4XW" Nothing w) (voucherWords "  Ann \t Lee " "" "")
       == Right (TE.decodeUtf8 (template "<text><tspan data-slot=\"for\">Ann Lee</tspan></text><text><tspan data-slot=\"from\"></tspan></text><text><tspan data-slot=\"note\"></tspan></text><text stroke-width=\"2\"><tspan data-slot=\"code\">K7Q2-M4XW</tspan></text>")))
   case voucherWords "<Emilie & 友達>" "Zoë Ångström-Łukasz" "山田花子より" of
     Left problem -> die ("Ordinary names were refused: " <> show problem)
     Right written -> do
-      let svg = fillVoucher parsed "K7Q2-M4XW" written
+      let svg = fillVoucher parsed "K7Q2-M4XW" Nothing written
       check "Typed text is escaped" ("&lt;Emilie &amp; 友達&gt;" `T.isInfixOf` svg && not ("<Emilie" `T.isInfixOf` svg))
       check "Accented and Japanese text is kept" (all (`T.isInfixOf` svg) ["Zoë Ångström-Łukasz", "山田花子より"])
       check "The code is filled in" ("<tspan data-slot=\"code\">K7Q2-M4XW</tspan>" `T.isInfixOf` svg)
@@ -46,7 +46,7 @@ main = do
   case voucherWords long "" "" of
     Left problem -> die ("A line one and a half times the slot was refused: " <> show problem)
     Right written -> check "A long line shrinks to fit its slot"
-      ("<tspan data-slot=\"for\" font-size=\"0.61em\">" `T.isInfixOf` fillVoucher parsed "K7Q2-M4XW" written)
+      ("<tspan data-slot=\"for\" font-size=\"0.61em\">" `T.isInfixOf` fillVoucher parsed "K7Q2-M4XW" Nothing written)
   check "A slot holds 33 average letters" (lineUnits (T.replicate 33 "a") == slotBudget)
   check "Capitals and Japanese count wider than lower case"
     (lineUnits "ANNA" > lineUnits "anna" && lineUnits "山田" > lineUnits "ab")
@@ -62,6 +62,17 @@ main = do
   check "Refusals explain themselves"
     (voucherProblemText (Unprintable "Message" '\x1F382') == "The voucher cannot print \x201C\x1F382\x201D in \x201CMessage\x201D."
       && "too long" `T.isInfixOf` voucherProblemText (TooLong "For"))
+  let qrTemplate = template "<text>{{code}}</text><g transform=\"translate(1133 719) scale(203)\">{{qr}}</g>"
+  withQr <- either (die . T.unpack) pure (parseVoucherTemplate qrTemplate)
+  check "A template may carry the voucher's own QR code" (voucherNeedsQr withQr && not (voucherNeedsQr parsed))
+  matrix <- either (die . show) pure (parseQrMatrix (T.unlines [T.concat [if (r + c) `mod` 2 == 0 then "##" else "  " | c <- [0 .. 20 :: Int]] | r <- [0 .. 20 :: Int]]))
+  let drawn = qrUnitPath matrix
+  check "The QR path fills the unit square with exact shared edges"
+    ("M0.00000 0.00000H0.04762V0.04762H0.00000Z" `T.isPrefixOf` drawn && "V1.00000H0.95238Z" `T.isSuffixOf` drawn)
+  check "The QR slot takes the path, and nothing but path data"
+    (("<path data-slot=\"qr\" d=\"" <> drawn <> "\"/>") `T.isInfixOf` fillVoucher withQr "K7Q2-M4XW" (Just drawn) noWords
+      && not ("<script" `T.isInfixOf` fillVoucher withQr "K7Q2-M4XW" (Just "M0 0<script>") noWords)
+      && not ("data-slot=\"qr\"" `T.isInfixOf` fillVoucher withQr "K7Q2-M4XW" Nothing noWords))
   args <- getArgs
   case args of
     [] -> pure ()
@@ -70,7 +81,10 @@ main = do
       real <- either (die . T.unpack) pure (parseVoucherTemplate bytes)
       sample <- either (die . show) pure (voucherWords "Ann Lee" "Sam & the kitchen team" "Happy birthday! Enjoy the mochi.")
       renderer <- newArtworkRenderer (takeDirectory out </> "voucher-tmp")
-      pdf <- renderPrintPdf renderer (voucherSize real) (fillVoucher real "K7Q2-M4XW" sample)
+      qrPath <- if voucherNeedsQr real
+        then either (die . show) (pure . Just . qrUnitPath) =<< encodeQr "https://okashi-school.com/redeem#booking=K7Q2-M4XW"
+        else pure Nothing
+      pdf <- renderPrintPdf renderer (voucherSize real) (fillVoucher real "K7Q2-M4XW" qrPath sample)
       either (die . show) (BS.writeFile out) pdf
     _ -> die "Usage: gift-voucher-test [--render TEMPLATE OUTPUT.pdf]"
   putStrLn "Gift voucher checks passed"

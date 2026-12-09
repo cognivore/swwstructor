@@ -73,6 +73,7 @@ import Swwstructor.Server.InvitationStripe (fetchInvitationPrice, fetchTestGiftP
 import Swwstructor.Server.GiftTestLink (TestLinks, openTestLinks)
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
 import Swwstructor.Server.GiftVoucher (VoucherTemplate, parseVoucherTemplate)
+import Swwstructor.Server.VoucherDownloads (newVoucherDownloads)
 import Swwstructor.Server.SecretStore
   ( MasterKey
   , SecretBundle
@@ -187,6 +188,7 @@ main = do
   partnerPrice <- fmap T.pack . nonEmptyEnv <$> lookupEnv "SWW_INVITATION_PARTNER_PRICE_ID"
   artwork <- newArtworkRenderer (dataDir </> "invitation-artwork")
   giftVoucher <- readGiftVoucher
+  voucherDownloads <- newVoucherDownloads
   giftTestPrice <- fmap T.pack . nonEmptyEnv <$> lookupEnv "SWW_GIFT_TEST_PRICE_ID"
   giftTestLinks <- maybe (pure Nothing) (const (readGiftTestLinks (dataDir </> "gift-test-link"))) giftTestPrice
   let bookingCtx =
@@ -236,6 +238,7 @@ main = do
           , aeInvitationPrice = \tier -> fetchInvitationPrice mgr loadStripe tier (case tier of Friend -> friendPrice; Partner -> partnerPrice; Custom _ -> partnerPrice)
           , aeInvitationArtwork = artwork
           , aeGiftVoucher = giftVoucher
+          , aeVoucherDownloads = voucherDownloads
           , aeGiftTestLinks = giftTestLinks
           , aeGiftTestPrice = maybe (pure (Left "No gift test price is configured.")) (fetchTestGiftPrice mgr loadStripe) giftTestPrice
           , aeCompensation = liveCompensationStripe mgr loadStripe (T.pack baseUrl)

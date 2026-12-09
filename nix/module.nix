@@ -186,7 +186,10 @@ let
             a PDF of the template's printed size; Stripe's receipt links to
             the same page. The root <svg> declares width and height in
             millimetres, and its text holds {{for}}, {{from}}, {{note}} and
-            {{code}}, each line designed to hold 33 average letters. Nothing
+            {{code}}, each line designed to hold 33 average letters. An
+            optional {{qr}} becomes the voucher's own QR code (the site's
+            /redeem page with its code filled in), one path filling the unit
+            square, placed by the template's transform. Nothing
             the buyer types is stored. null = a paid gift lands on its plain
             ticket page.
           '';
@@ -245,8 +248,7 @@ in
         # age: secret decryption at start. imagemagick: HEIC -> JPEG for the
         # media library (iPhone uploads from browsers that cannot decode HEIC).
         path = [ pkgs.age pkgs.imagemagick ]
-          ++ lib.optionals (invitationsEnabled inst) [ pkgs.qrencode ]
-          ++ lib.optionals (artworkEnabled inst) [ pkgs.librsvg ];
+          ++ lib.optionals (artworkEnabled inst) [ pkgs.qrencode pkgs.librsvg ];
         serviceConfig = {
           Restart = "always";
           RestartSec = 3;

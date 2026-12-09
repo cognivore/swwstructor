@@ -4,7 +4,10 @@
 -- | Printable gift vouchers. The operator supplies one SVG template: its root
 -- element declares the printed size in millimetres, and its text holds the
 -- slots @{{for}}@, @{{from}}@, @{{note}}@ and @{{code}}@. The buyer of a gift
--- ticket fills in the first three; the code comes from the paid ticket.
+-- ticket fills in the first three; the code comes from the paid ticket. An
+-- optional @{{qr}}@ becomes that voucher's own QR code as one path filling
+-- the unit square, so the template places it with a transform such as
+-- @<g transform="translate(1133 719) scale(203)">{{qr}}</g>@.
 -- Nothing the buyer types is stored: it exists only in the request that
 -- renders their PDF. Everything here is pure; rendering goes through the
 -- shared artwork converter.
@@ -18,6 +21,7 @@ module Swwstructor.Server.GiftVoucher
   , VoucherProblem (..)
   , voucherProblemText
   , fillVoucher
+  , voucherNeedsQr
   , lineUnits
   , slotBudget
   , voucherPage
@@ -35,7 +39,7 @@ import Swwstructor.Server.InvitationArtwork (PrintSize, brandFontFaces, printSiz
 import Swwstructor.Site (messagePage)
 import Swwstructor.Theme (Theme)
 
-data Slot = ForSlot | FromSlot | NoteSlot | CodeSlot
+data Slot = ForSlot | FromSlot | NoteSlot | CodeSlot | QrSlot
   deriving (Eq, Show, Enum, Bounded)
 
 slotName :: Slot -> Text
@@ -44,6 +48,7 @@ slotName = \case
   FromSlot -> "from"
   NoteSlot -> "note"
   CodeSlot -> "code"
+  QrSlot -> "qr"
 
 data Piece = Verbatim !Text | Hole !Slot
   deriving (Eq, Show)
@@ -95,7 +100,7 @@ splitSlots text = case T.breakOn "{{" text of
     let (name, after) = T.breakOn "}}" (T.drop 2 rest)
     slot <- case lookup name [(slotName s, s) | s <- [minBound .. maxBound]] of
       Just s | not (T.null after) -> Right s
-      _ -> Left ("the gift voucher template has an unknown slot {{" <> T.take 24 name <> "}}; the slots are {{for}}, {{from}}, {{note}} and {{code}}")
+      _ -> Left ("the gift voucher template has an unknown slot {{" <> T.take 24 name <> "}}; the slots are {{for}}, {{from}}, {{note}}, {{code}} and {{qr}}")
     (\more -> Verbatim before : Hole slot : more) <$> splitSlots (T.drop 2 after)
 
 -- | The three lines a buyer may write. Each may be empty: the printed line
@@ -171,12 +176,18 @@ lineUnits = sum . map width . T.unpack
       | isDigit c = 1.2
       | otherwise = 1
 
+-- | Whether the template prints the voucher's own QR code.
+voucherNeedsQr :: VoucherTemplate -> Bool
+voucherNeedsQr = elem (Hole QrSlot) . vtPieces
+
 -- | The template with its slots filled. Every value is escaped; a line longer
--- than its designed width shrinks to fit, never past its own line.
-fillVoucher :: VoucherTemplate -> Text -> VoucherWords -> Text
-fillVoucher template code given = T.concat (map piece (vtPieces template))
+-- than its designed width shrinks to fit, never past its own line. The QR
+-- slot takes the voucher's QR path ('qrUnitPath'), or stays empty without one.
+fillVoucher :: VoucherTemplate -> Text -> Maybe Text -> VoucherWords -> Text
+fillVoucher template code qr given = T.concat (map piece (vtPieces template))
   where
     piece (Verbatim text) = text
+    piece (Hole QrSlot) = maybe "" (\d -> "<path data-slot=\"qr\" d=\"" <> T.filter (`elem` ("MHVZ0123456789. " :: String)) d <> "\"/>") qr
     piece (Hole slot) =
       let value = valueOf slot
        in "<tspan data-slot=\"" <> slotName slot <> "\"" <> fit slot value <> ">" <> xmlText value <> "</tspan>"
@@ -185,6 +196,7 @@ fillVoucher template code given = T.concat (map piece (vtPieces template))
       FromSlot -> wordsFrom given
       NoteSlot -> wordsNote given
       CodeSlot -> code
+      QrSlot -> ""
     fit CodeSlot _ = ""
     fit _ value
       | lineUnits value <= slotBudget = ""
@@ -195,12 +207,12 @@ fillVoucher template code given = T.concat (map piece (vtPieces template))
 -- download. No explanations; the voucher shows what each line is for. The
 -- inputs carry what was typed; the preview script copies them onto the
 -- voucher, also after a refused download or the browser's back button.
-voucherPage :: Theme -> Text -> VoucherTemplate -> (Text, Text, Text) -> Maybe Text -> Html
-voucherPage theme code template (for, from, note) problem =
+voucherPage :: Theme -> Text -> VoucherTemplate -> Maybe Text -> (Text, Text, Text) -> Maybe Text -> Html
+voucherPage theme code template qr (for, from, note) problem =
   messagePage theme Nothing "Your gift voucher" $
     htmlConcat
       [ elAttr "style" [] (rawHtml (brandFontFaces <> voucherCss))
-      , elAttr "div" [("class", "sww-voucher")] (rawHtml (fillVoucher template code noWords))
+      , elAttr "div" [("class", "sww-voucher")] (rawHtml (fillVoucher template code qr noWords))
       , maybe mempty (elAttr "p" [("class", "sww-voucher-problem"), ("role", "alert")] . esc) problem
       , elAttr "form" [("method", "post"), ("action", "/gift/" <> code <> "/voucher.pdf"), ("class", "sww-voucher-form")] $
           elAttr "div" [("class", "sww-schedfields")] (htmlConcat [field "for" "For" for, field "from" "From" from, field "note" "Message" note])

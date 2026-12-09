@@ -26,6 +26,7 @@ import Swwstructor.Server.App (AppEnv (..), Stage (Test), swwApp)
 import Swwstructor.Server.DirectStripe (liveDirectStripe)
 import Swwstructor.Server.CompensationStripe
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
+import Swwstructor.Server.VoucherDownloads (newVoucherDownloads)
 import Swwstructor.Server.Booking
 import Swwstructor.Server.Catalog (newCatalogCache)
 import Swwstructor.Server.Notify (BookingCtx (..), drainReservationEmails, ensureReservationSideEffects, announceVenues)
@@ -79,8 +80,9 @@ exercise dir = do
   catalog <- newCatalogCache
   calendarAttempts <- newIORef (0 :: Int)
   artwork <- newArtworkRenderer (dir </> "artwork")
+  downloads <- newVoucherDownloads
   let ctx = BookingCtx manager lessons True (modifyIORef' calendarAttempts (+ 1) >> pure Nothing) (pure Nothing) [] "Okashi School" "https://okashi-school.com" "Europe/London" "+00:00" (pure [slot]) (listVenues venues) "kitchen"
-      env = AppEnv site "https://okashi-school.com" Test secretFile master session "fixture-password" manager dir dir catalog spent lessons payments ctx venues Nothing Nothing (liveDirectStripe manager (pure Nothing)) (pure (Right [])) (const (pure (Left "fixture not configured"))) artwork Nothing Nothing (pure (Left "fixture not configured")) (liveCompensationStripe manager (pure Nothing) "https://okashi-school.com")
+      env = AppEnv site "https://okashi-school.com" Test secretFile master session "fixture-password" manager dir dir catalog spent lessons payments ctx venues Nothing Nothing (liveDirectStripe manager (pure Nothing)) (pure (Right [])) (const (pure (Left "fixture not configured"))) artwork Nothing downloads Nothing (pure (Left "fixture not configured")) (liveCompensationStripe manager (pure Nothing) "https://okashi-school.com")
   app <- scottyApp (swwApp env)
   let requestTo target method path headers body = runSession (srequest (SRequest ((setPath defaultRequest path) {requestMethod = method, requestHeaders = headers}) body)) target
       request = requestTo app

@@ -34,6 +34,7 @@ import Swwstructor.Server.CompensationStripe
 import qualified Swwstructor.Server.Invitation as Inv
 import Swwstructor.Server.InvitationArtwork (newArtworkRenderer)
 import Swwstructor.Server.GiftVoucher (parseVoucherTemplate)
+import Swwstructor.Server.VoucherDownloads (newVoucherDownloads)
 import Swwstructor.Server.InvitationStripe (InvitationPrice (..), TestGiftPrice (..), validateInvitationPrice, validateTestGiftPrice)
 import Swwstructor.Server.GiftTestLink (currentTestToken, openTestLinks)
 import Swwstructor.Server.Notify (BookingCtx (..), siteSlots)
@@ -92,6 +93,7 @@ exercise dir = do
   refunded <- newIORef False
   linkRequests <- newIORef []
   artwork <- newArtworkRenderer (dir </> "artwork")
+  downloads <- newVoucherDownloads
   let stripe = DirectStripe
         { directCreate = \request -> do
             let code = drCode request
@@ -131,6 +133,7 @@ exercise dir = do
         , aeInvitationPrice = \tier -> pure (Right (InvitationPrice (case tier of Inv.Friend -> "price_friend"; Inv.Partner -> "price_partner"; Inv.Custom _ -> "prod_private") "Mochi class invitation"))
         , aeInvitationArtwork = artwork
         , aeGiftVoucher = Nothing
+        , aeVoucherDownloads = downloads
         , aeGiftTestLinks = Nothing
         , aeGiftTestPrice = pure (Left "fixture: no gift test price")
         , aeCompensation = CompensationStripe
@@ -837,12 +840,27 @@ exercise dir = do
   foreignForm <- printVoucher gift [("Origin", "https://attacker.example")] [("for", "Ann")]
   check "another website cannot use the voucher printer" (status foreignForm == 403)
   printed <- printVoucher gift [("Origin", "null")] [("for", "Ann"), ("from", "Sam"), ("note", "")]
-  check "a filled voucher downloads as an A5 PDF, or explains why it could not"
-    (case status printed of
-      200 -> lookup hContentType (simpleHeaders printed) == Just "application/pdf" && "%PDF-" `BL.isPrefixOf` simpleBody printed
-        && lookup "Content-Disposition" (simpleHeaders printed) == Just (TE.encodeUtf8 ("attachment; filename=\"gift-voucher-" <> gift <> ".pdf\""))
-      500 -> "couldn't make the PDF" `T.isInfixOf` textOf printed && "value=\"Ann\"" `T.isInfixOf` textOf printed
-      _ -> False)
+  case (status printed, lookup hLocation (simpleHeaders printed)) of
+    (303, Just location) -> do
+      check "the PDF downloads from an ordinary address carrying no typed words"
+        (path "/gift/" gift "/voucher/" `BS.isPrefixOf` location && TE.encodeUtf8 ("/gift-voucher-" <> gift <> ".pdf") `BS.isSuffixOf` location
+          && not ("Ann" `BS.isInfixOf` location))
+      firstFetch <- giftRequest methodGet location [] ""
+      secondFetch <- giftRequest methodGet location [] ""
+      check "the download is a real A4 PDF that can be fetched again, as phones do to save it"
+        (all ((== 200) . status) [firstFetch, secondFetch]
+          && lookup hContentType (simpleHeaders firstFetch) == Just "application/pdf"
+          && "%PDF-" `BL.isPrefixOf` simpleBody firstFetch && simpleBody firstFetch == simpleBody secondFetch
+          && lookup "Content-Disposition" (simpleHeaders firstFetch) == Just (TE.encodeUtf8 ("attachment; filename=\"gift-voucher-" <> gift <> ".pdf\"")))
+      let token = BC.takeWhile (/= '/') (BS.drop (BS.length (path "/gift/" gift "/voucher/")) location)
+      otherFile <- giftRequest methodGet (path "/gift/" gift "/voucher/" <> token <> "/other.pdf") [] ""
+      foreignVoucher <- giftRequest methodGet (path "/gift/" "ZZZZ-9999" "/voucher/" <> token <> TE.encodeUtf8 "/gift-voucher-ZZZZ-9999.pdf") [] ""
+      guessed <- giftRequest methodGet (path "/gift/" gift "/voucher/" <> "00000000000000000000000000000000" <> TE.encodeUtf8 ("/gift-voucher-" <> gift <> ".pdf")) [] ""
+      check "a download address works only for its own voucher and token"
+        (all ((== 404) . status) [otherFile, foreignVoucher, guessed] && "has expired" `T.isInfixOf` textOf guessed)
+    (500, _) -> check "a voucher that could not be rendered says so and keeps what was typed"
+      ("couldn't make the" `T.isInfixOf` textOf printed && "value=\"Ann\"" `T.isInfixOf` textOf printed)
+    _ -> fail "Download PDF must lead to the PDF or explain why it could not"
   -- The webhook can also arrive first; the return page then finds the ticket.
   secondBuyer <- newCookie
   let secondGift = codeOf secondBuyer
