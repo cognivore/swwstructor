@@ -1,0 +1,58 @@
+cabal-version:      3.0
+name:               webmonad-contrib
+version:            0.1.0.0
+synopsis:           Composable layouts and site components for stickywebwm
+description:
+  Compose typed windows and reusable content into responsive pages. Interpret a
+  single stickywebwm document as native placements, HTML or CSS Grid. Includes
+  shared sections, editorial templates, catalogues and schedule projections.
+category:           Web
+license:            MIT
+author:             swwstructor contributors
+maintainer:         jm@memorici.de
+build-type:         Simple
+extra-source-files: README.md, client/*.js, examples/*.hs, test/*.mjs
+
+common settings
+  default-language: GHC2021
+  ghc-options:
+    -Wall -Wcompat -Wincomplete-record-updates
+    -Wincomplete-uni-patterns -Wredundant-constraints
+  build-depends:
+      base >=4.17 && <5
+    , containers >=0.6.3 && <0.8
+    , stickywebwm >=0.1 && <0.2
+    , text >=1.2 && <3
+
+library
+  import:           settings
+  hs-source-dirs:   src
+  build-depends:    file-embed >=0.0.15 && <0.1
+  exposed-modules:
+    Webmonad.Contrib.Layout
+    Webmonad.Contrib.Responsive
+    Webmonad.Contrib.Html
+    Webmonad.Contrib.Markdown
+    Webmonad.Contrib.Block
+    Webmonad.Contrib.Content
+    Webmonad.Contrib.Money
+    Webmonad.Contrib.Partials
+    Webmonad.Contrib.Projection
+    Webmonad.Contrib.Schedule
+    Webmonad.Contrib.Site
+    Webmonad.Contrib.Templates
+    Webmonad.Contrib.Theme
+
+test-suite contrib-test
+  import:           settings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Spec.hs
+  build-depends:    webmonad-contrib
+
+benchmark resize
+  import:           settings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   bench
+  main-is:          Resize.hs
+  build-depends:    webmonad-contrib
