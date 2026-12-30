@@ -19,15 +19,19 @@ async function showcase(t) {
   const dir = await mkdtemp(join(tmpdir(),"studio-showcase-"))
   const data = join(dir,"data")
   const {theme} = JSON.parse(await readFile(join(root,"sites/nyt/site.json"),"utf8"))
-  const date = new Date(Date.now()+14*86400000).toISOString().slice(0,10)
+  const areas = ["Studio","Garden"]
+  const start = Date.now()+14*86400000
+  const slots = Array.from({length:7},(_,i)=>({
+    date:new Date(start + i*7*86400000).toISOString().slice(0,10),
+    start:"14:00",end:"16:00",area:areas[i%2],cap:4,description:"Tea workshop"
+  }))
   const site = {
     title:"Workshop",description:"Sample",theme:{...theme,fontUrl:null},nav:[],footer:"",partials:[],
     pages:[{path:"/",title:"Home",sections:[
       {section:"prose",headline:"Welcome",body:"Visit the studio."},
-      {section:"upcomingClasses",title:"Upcoming dates",priceIds:[price],areaFilters:[]},
-      {section:"scheduleClass",title:"Schedule",maxWeekly:3,slots:[
-        {date,start:"14:00",end:"16:00",area:"Studio",cap:4,description:"Tea workshop"}
-      ]}
+      {section:"upcomingClasses",title:"Upcoming dates",priceIds:[price],
+        areaFilters:areas.map(area=>({area,label:area}))},
+      {section:"scheduleClass",title:"Schedule",maxWeekly:3,slots}
     ]}]
   }
   await writeFile(join(dir,"site.json"),JSON.stringify(site))
@@ -81,6 +85,22 @@ test("Seven Studio edits stay local and integrations stay disconnected",{timeout
   const page = await ctx.newPage()
   page.setDefaultTimeout(5000)
   page.on("pageerror",err=>unexpected.push(err.message))
+  await t.test("the phone date pager reports the visible range for the current venue",async()=>{
+    await page.goto("/")
+    const widget = page.locator(".sww-upcoming-enhanced").first()
+    const label = widget.locator(".sww-class-month")
+    const dates = widget.locator(".sww-class-date:visible")
+    await label.waitFor()
+    const count = await dates.count()
+    assert.ok(count >= 3 && count < 6)
+    assert.ok((await label.textContent()).endsWith("Dates 1–"+count+" of 7"))
+    await widget.getByRole("button",{name:"Later dates"}).click()
+    const end = count + await dates.count()
+    assert.ok((await label.textContent()).endsWith("Dates "+(count+1)+"–"+end+" of 7"))
+    await widget.getByRole("button",{name:"Garden"}).click()
+    assert.equal(await dates.count(),3)
+    assert.doesNotMatch(await label.textContent(),/ of /)
+  })
   const ready = async path=>{
     if(path) await page.goto(path)
     await page.locator(".studio-preview-badge").getByText("Seven preview").waitFor()
@@ -103,8 +123,20 @@ test("Seven Studio edits stay local and integrations stay disconnected",{timeout
   assert.equal(await page.locator('form[action="/admin/media/delete"] button').isEnabled(),true)
   await ready("/admin/section?path=/&i=0")
   await page.locator(".save-status").getByText("Published").waitFor()
-  await page.locator("[name=headline]").fill("Only on Seven")
-  await page.locator(".save-status").getByText("Draft synced").waitFor()
+  await t.test("an expired sign-in retains the draft and refreshes the preview after access returns",async()=>{
+    const api = "**/admin/editor/v1/**"
+    await page.route(api,route=>route.fulfill({status:route.request().method()==="GET"?401:403}))
+    await page.locator("[name=headline]").fill("Only on Seven")
+    await page.locator(".preview .hint.warn").waitFor()
+    await page.locator(".draft-message").getByText(/session expired/).waitFor()
+    assert.ok(await page.evaluate(()=>Object.keys(localStorage).some(k=>k.startsWith("studio.draft.v1/"))))
+    await page.unroute(api)
+    // The normal background sync discovers that the session was renewed
+    // on another tab, with no edit, reload or network change in this tab.
+    await page.locator(".save-status").getByText("Draft synced").waitFor()
+    await page.frameLocator("iframe").getByText("Only on Seven",{exact:true}).waitFor()
+    assert.equal(await page.locator(".preview .hint.warn").count(),0)
+  })
   const published = page.waitForResponse(r=>r.request().method()==="POST" && new URL(r.url()).pathname==="/admin/section")
   await page.locator(".edit-actions button[value=save]").click()
   assert.ok((await published).ok())

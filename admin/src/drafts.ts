@@ -235,7 +235,9 @@ export function connect(model:FormModel, preview:()=>void) {
     if (closed || publishing || inFlight) return
     try {
       await run()
-      if (failed) { alert(); failed = false }
+      // A preview POST may have failed with the draft while access was
+      // unavailable. Render the recovered version without another keystroke.
+      if (failed) { alert(); failed = false; preview() }
     } catch (e) { failed = true; report(e) }
   }
   const schedule = (delay = 450) => {

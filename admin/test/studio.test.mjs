@@ -33,27 +33,44 @@ async function fixtureServer(t) {
   const probe = createServer().listen(0,"127.0.0.1")
   await once(probe,"listening")
   const port = probe.address().port
-  probe.close()
+  await new Promise(done=>probe.close(done))
   const baseURL = "http://127.0.0.1:"+port
   const password = randomBytes(24).toString("hex")
   const store = join(dir,"data","site.json")
   await mkdir(join(dir,"data"))
   await writeFile(join(dir,"site.json"),JSON.stringify(fixture))
-  const child = spawn(server(),[], {cwd:root,stdio:"ignore",env:{
+  const env = {
     PATH:process.env.PATH,SWW_BIND:"127.0.0.1",SWW_SITE_DIR:dir,SWW_DATA_DIR:join(dir,"data"),
     SWW_BOOKING_CALENDAR_ENABLED:"false",SWW_MASTER_KEY:randomBytes(32).toString("hex"),
     SWW_ADMIN_PASSWORD:password,BASE_URL:baseURL,PORT:String(port)
-  }})
-  let error
-  child.on("error",err=>{ error = err })
+  }
+  let child
+  async function start() {
+    child = spawn(server(),[],{cwd:root,stdio:"ignore",env})
+    let error
+    child.on("error",err=>{ error = err })
+    await eventually(async()=> {
+      if (error || child.exitCode !== null || child.signalCode)
+        throw error || new Error("Fixture failed to start. Check the demo site and SWW_SERVER.")
+      return (await fetch(baseURL+"/health").catch(()=>null))?.ok
+    },"start server")
+  }
+  async function stop(signal) {
+    if (!child?.pid || child.exitCode !== null || child.signalCode) return
+    const exited = once(child,"exit")
+    child.kill(signal)
+    await exited
+  }
+  async function crashAndRestart() {
+    await stop("SIGKILL")
+    assert.equal(child.signalCode,"SIGKILL","The test must interrupt the actual server process")
+    await start()
+  }
   t.after(async () => {
-    if (child.exitCode === null && child.pid) { child.kill(); await once(child,"exit") }
+    await stop("SIGTERM")
     await rm(dir,{recursive:true,force:true})
   })
-  await eventually(async()=> {
-    if (error || child.exitCode !== null) throw error || new Error("Fixture failed to start. Check the demo site and SWW_SERVER.")
-    return (await fetch(baseURL+"/health").catch(()=>null))?.ok
-  },"start server")
+  await start()
   const browser = await chromium.launch({executablePath:chrome(),headless:true,args:["--disable-dev-shm-usage"]})
   t.after(()=>browser.close())
   const errors = []
@@ -69,7 +86,7 @@ async function fixtureServer(t) {
     await page.waitForURL("**/admin")
     return page
   }
-  return {login,errors,baseURL,store,content:async()=>JSON.parse(await readFile(store,"utf8"))}
+  return {login,errors,baseURL,store,crashAndRestart,content:async()=>JSON.parse(await readFile(store,"utf8"))}
 }
 
 async function eventually(check,label) {
@@ -88,6 +105,48 @@ const synced = page => eventually(async()=>await page.locator(".save-status").in
 const writer = page => page.locator(".ProseMirror").first()
 const editor = "/admin/section?path=/&i=0"
 const publish = page => page.locator("[data-editor] button[value=save]").click()
+
+test("synced drafts, publications and their history survive process loss", {timeout:45000}, async t => {
+  const {login,errors,content,crashAndRestart} = await fixtureServer(t)
+  const before = await content()
+  const title = "Spring tea · 春のお茶"
+  const first = await login()
+  await ready(first,editor)
+  await first.locator("[name=headline]").fill(title)
+  await writer(first).click()
+  await first.keyboard.press("Control+End")
+  await first.keyboard.type(" Bring a friend.")
+  await synced(first)
+  await crashAndRestart()
+  await first.context().close()
+  assert.deepEqual(await content(),before,"A synced draft must stay unpublished on restart")
+
+  // Each login creates a clean browser profile. Recovery must come from
+  // persistent storage even when the device and its journal are gone.
+  const next = await login()
+  await ready(next,editor)
+  await synced(next)
+  assert.equal(await next.locator("[name=headline]").inputValue(),title)
+  assert.equal(await writer(next).innerText(),"We make tea together. Bring a friend.")
+  assert.equal(await writer(next).locator("strong").innerText(),"tea")
+  const receipt = next.waitForResponse(r=>r.request().method()==="POST" && new URL(r.url()).pathname==="/admin/section")
+  await publish(next)
+  assert.ok((await receipt).ok(),"The server must acknowledge publication before the crash")
+  await crashAndRestart()
+  await next.context().close()
+
+  const last = await login()
+  await last.goto("/")
+  await last.getByText(title,{exact:true}).waitFor()
+  assert.equal((await content()).pages[0].sections[0].headline,title)
+  await last.goto("/admin/history")
+  await last.locator(".version-row").first().click()
+  await last.locator(".restore-row form button[type=submit]").first().click()
+  await last.locator("#studio-confirm[open] [value=confirm]").click()
+  await eventually(async()=>(await content()).pages[0].sections[0].headline===section.headline,"restore after restart")
+  assert.deepEqual(await content(),before)
+  assert.deepEqual(errors,[])
+})
 
 test("Studio collaboration, reuse and recovery", {timeout:120000}, async t => {
   const {login,errors,baseURL,content,store} = await fixtureServer(t)

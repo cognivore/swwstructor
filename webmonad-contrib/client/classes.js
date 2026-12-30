@@ -52,7 +52,12 @@
       }
       const first = row[0].tab.dataset.month;
       const last = row[row.length - 1].tab.dataset.month;
-      month.textContent = first === last ? first : first + " – " + last;
+      const months = first === last ? first : first + " – " + last;
+      const offset = page * per;
+      const range = row.length === 1 ? "Date " + (offset + 1)
+        : "Dates " + (offset + 1) + "–" + (offset + row.length);
+      const label = shown.length <= per ? months : months + " · " + range + " of " + shown.length;
+      if (month.textContent !== label) month.textContent = label;
     }
 
     function follow(item) {

@@ -329,7 +329,7 @@ themeCss th =
         , ".sww-class-page{appearance:none;flex:none;width:34px;height:46px;padding:0 0 3px;font:400 26px/1 var(--sww-display);color:var(--sww-fg);border:0;background:transparent;cursor:pointer;}"
         , ".sww-class-page:disabled{opacity:.22;cursor:default;}"
         , ".sww-class-page[hidden]{display:none;}"
-        , ".sww-upcoming-enhanced .sww-class-month{display:block;text-align:center;font-size:11px;letter-spacing:.04em;color:var(--sww-muted);margin:6px 0 0;}"
+        , ".sww-upcoming-enhanced .sww-class-month{display:block;text-align:center;text-wrap:balance;font-size:11px;letter-spacing:.04em;color:var(--sww-muted);margin:6px 0 0;}"
         , ".sww-class-date{appearance:none;flex:none;width:46px;height:46px;padding:0;font:600 11px/1 var(--sww-body);font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--sww-fg);border:1px solid var(--sww-border);border-radius:0;background:transparent;cursor:pointer;}"
         , ".sww-class-date[hidden]{display:none;}"
         , ".sww-class-date.sww-class-date-inwin{border-color:var(--sww-accent);color:var(--sww-accent);}"

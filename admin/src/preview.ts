@@ -72,7 +72,8 @@ export function preview(model?:FormModel) {
     style.textContent = [
       "[data-win], [data-win] * {cursor:pointer!important}",
       "[data-win]:hover,[data-win]:focus-visible {outline:2px solid #006b54;outline-offset:-2px}",
-      "[data-current] {box-shadow:inset 3px 0 #0e926d;background-color:#079b690a}"
+      "[data-current] {position:relative;background-color:#079b690a}",
+      "[data-current]::after {content:'';position:absolute;inset-block:0;inset-inline-start:-10px;width:3px;background:#0e926d;pointer-events:none}"
     ].join("\n")
     doc.head.append(style)
     const visited = new Set<string>()
@@ -125,7 +126,8 @@ export function preview(model?:FormModel) {
       try {
         const res = await request("/admin/editor/v1/preview?"+target(model.form),{method:"POST",body:model.params()})
         const text = await res.text()
-        if (seq !== generation || !text.includes('id="studio-origins"')) return
+        if (seq !== generation) return
+        if (!text.includes('id="studio-origins"')) throw new Error("The server returned an incomplete preview.")
         scroll = frame.contentWindow?.scrollY || 0
         frame.srcdoc = text
         hint.textContent = "Draft preview · Select a section to edit it."
@@ -137,6 +139,9 @@ export function preview(model?:FormModel) {
       }
     },350)
   }
+  const retry = () => { if (hint.classList.contains("warn")) update() }
+  window.addEventListener("online",retry)
+  window.addEventListener("focus",retry)
   if (model && target(model.form).has("new")) { frame.addEventListener("load",update,{once:true}); update() }
   return update
 }
