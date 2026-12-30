@@ -1,22 +1,15 @@
 /**
- * Content-as-data: the TypeScript twin of the constructor's content JSON schema.
+ * Static authoring types for the constructor's unversioned SiteSpec JSON.
  *
- * Every interface here mirrors, field-for-field, a value the Haskell
- * `Swwstructor.Content` codec reads and writes (see
- * `src/Swwstructor/Content.hs`, `Theme.hs`, `Money.hs`). An admin editor can
- * therefore author a {@link SiteSpec} with full type-safety, and the JSON it
- * produces round-trips through the Haskell decoder.
+ * The Haskell codec in `webmonad-contrib/src/Webmonad/Contrib/Content.hs`
+ * owns decoding and defaults. Server-resolved data such as live availability
+ * stays out of editor drafts.
  *
- * Conventions, taken from the codec:
- *   - Optional fields (`?:`) are exactly the Haskell `Maybe` fields: the encoder
- *     omits them when absent, and the decoder reads a missing key as absent.
- *   - `Price.amount` is an INTEGER count of minor units (cents); `currency` is a
- *     lower-case ISO code.
- *   - {@link SectionSpec} is a discriminated union on the `section` string tag —
- *     the same closed vocabulary as the Haskell `SectionSpec` sum.
+ * Optional fields (`?:`) may be omitted when authoring a draft. The encoder
+ * writes some of these back with their default values.
  *
- * This module is rendering/editor glue only: it never describes layout geometry
- * (that is the engine's job, consumed via {@link "./preview.js"}).
+ * {@link SectionSpec} mirrors the section tags in the Haskell `SectionSpec` sum.
+ * The layout engine computes geometry for {@link "./preview.js"}.
  */
 
 /* -------------------------------------------------------------------------- */
@@ -50,8 +43,8 @@ export interface Cta {
 }
 
 /**
- * A navigation link. (Haskell `NavLink` from `Swwstructor.Block`.) Shared by the
- * site nav, `navStrip`, and `ribbon` sections.
+ * The site nav, `navStrip` and `ribbon` sections share the same link type.
+ * (Haskell `NavLink` from `Webmonad.Contrib.Block`.)
  */
 export interface NavLink {
   label: string;
@@ -127,13 +120,38 @@ export interface CompactMastheadSection {
   tagline?: string;
 }
 
-/** Dates and availability are resolved server-side from the shared schedule. */
+/** An owner-defined class time. The server supplies the reservation count. */
+export interface SlotSpec {
+  /** Site-local date in YYYY-MM-DD format. */
+  date: string;
+  /** Site-local start time in HH:MM format. */
+  start: string;
+  /** Site-local end time in HH:MM format. */
+  end: string;
+  area: string;
+  /** Number of places. Defaults to 6, with a minimum of 1. */
+  cap?: number;
+  /** Optional inline Markdown shown on the class card. */
+  description?: string;
+}
+
+/** A calendar where ticket holders choose a session. */
+export interface ScheduleClassSection {
+  section: "scheduleClass";
+  title?: string;
+  intro?: string;
+  /** Maximum distinct sessions per week. Omit or use zero for no limit. */
+  maxWeekly?: number;
+  slots: SlotSpec[];
+}
+
 /** An owner-named venue chip: the label shown and the class area it selects. */
 export interface AreaFilter {
   label: string;
   area: string;
 }
 
+/** Dated checkout. The server resolves offers from the schedule and catalogue. */
 export interface UpcomingClassesSection {
   section: "upcomingClasses";
   title?: string;
@@ -194,6 +212,13 @@ export interface ProductGridSection {
   products: Product[];
 }
 
+/** A live catalogue. The server fetches products and prices from Stripe. */
+export interface StripeCatalogSection {
+  section: "stripeCatalog";
+  title?: string;
+  intro?: string;
+}
+
 /** N prose columns under an optional title. (Haskell `RichColumns`.) */
 export interface RichColumnsSection {
   section: "richColumns";
@@ -241,14 +266,20 @@ export interface FooterSection {
   text: string;
 }
 
+/** Insert a named partial in a page or another partial. */
+export interface IncludeSection {
+  section: "include";
+  partial: string;
+}
+
 /**
  * The closed set of section kinds — a discriminated union on the `section` tag.
- * Each maps to a template in the Haskell `Swwstructor.Templates`. This is the
- * vocabulary an owner writes. (Haskell `SectionSpec`.)
+ * The server expands includes before applying `Webmonad.Contrib.Templates`.
  */
 export type SectionSpec =
   | MastheadSection
   | CompactMastheadSection
+  | ScheduleClassSection
   | UpcomingClassesSection
   | NavStripSection
   | RibbonSection
@@ -256,12 +287,14 @@ export type SectionSpec =
   | FeatureSplitSection
   | StoryRowSection
   | ProductGridSection
+  | StripeCatalogSection
   | RichColumnsSection
   | GallerySection
   | CtaBandSection
   | ContactSection
   | ProseSection
-  | FooterSection;
+  | FooterSection
+  | IncludeSection;
 
 /** The literal `section` tags, for editor pickers and exhaustiveness checks. */
 export type SectionTag = SectionSpec["section"];
@@ -321,6 +354,15 @@ export interface PageSpec {
 }
 
 /**
+ * A reusable group of sections. The server applies "header" and "footer"
+ * to every page.
+ */
+export interface PartialSpec {
+  name: string;
+  sections: SectionSpec[];
+}
+
+/**
  * A whole site: metadata, theme, shared nav, footer, and pages. (Haskell
  * `SiteSpec`.) `description` and `theme` are optional here — the decoder fills
  * them with `""` and the default theme respectively when absent.
@@ -333,6 +375,8 @@ export interface SiteSpec {
   nav: NavLink[];
   footer?: string;
   pages: PageSpec[];
+  /** Older documents may omit this array. The decoder defaults it to []. */
+  partials?: PartialSpec[];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -353,11 +397,8 @@ export function emptySite(): SiteSpec {
 }
 
 /**
- * Shallow structural guard: is `x` a plausible {@link SiteSpec}? Checks the two
- * load-bearing required fields — a string `title` and an array of `pages` — so
- * that JSON loaded from disk or the wire can be narrowed before use. It does NOT
- * deeply validate every section (the Haskell decoder is the authority for that);
- * it is a cheap fast-fail for an editor.
+ * Shallow compatibility check for trusted editor data. Checks only that `title`
+ * is a string and `pages` is an array. Use the Haskell decoder for untrusted JSON.
  */
 export function isSiteSpec(x: unknown): x is SiteSpec {
   if (typeof x !== "object" || x === null) return false;

@@ -1,57 +1,71 @@
 # swwstructor (TypeScript client)
 
-The admin/preview web client for **swwstructor**, a single-tenant website
-constructor built on the [`stickywebwm`](../../stickywebwm/ts) layout engine.
-
-It provides two things:
-
-1. **Type-safe content interfaces** (`src/content.ts`) — a TypeScript twin of the
-   constructor's content JSON schema (authored by the Haskell
-   `Swwstructor.Content` codec), so an admin editor can build a `SiteSpec` with
-   full type-safety and the JSON round-trips through the Haskell decoder.
-2. **A live layout preview** (`src/preview.ts`) — fetches the engine-solved
-   layout `Document` for a page and renders it responsively with sticky-overlay
-   behaviour, consuming the `stickywebwm` TS SDK.
-
-> The layout engine is the single source of truth. This client adds content and
-> rendering glue and a preview only — it never runs a second solver. The preview
-> only ever fetches a layout `Document`; **no key or secret ever reaches the
-> bundle.**
+This standalone SDK lets TypeScript clients author a `SiteSpec` and preview
+responsive pages using the `stickywebwm` solver. The Studio application lives
+in [admin](../admin).
 
 ## Install
 
-```sh
-cd ts
-npm install        # resolves stickywebwm via file:../../stickywebwm/ts
-```
+Use Node 24 and sibling checkouts of `swwstructor` and `stickywebwm`. From the
+`swwstructor` root, build the linked layout SDK before compiling this package.
 
-The `stickywebwm` dependency is linked from `../stickywebwm/ts` (its prebuilt
-`dist/` is what gets resolved).
+```sh
+(cd ../stickywebwm/ts && npm ci && npm run build)
+cd ts
+npm ci
+npm run build
+```
 
 ## Content model
 
+SDK 0.1 targets the unversioned site JSON read by
+[`Webmonad.Contrib.Content`](../webmonad-contrib/src/Webmonad/Contrib/Content.hs).
+Use `emptySite()` for a mutable draft or `satisfies SiteSpec` to check a literal.
+For example, define the ticket catalogue once and reuse it on two pages.
+
 ```ts
-import { emptySite, isSiteSpec, type SiteSpec, type SectionSpec } from "swwstructor";
+import type { IncludeSection, SiteSpec } from "swwstructor";
 
-const site: SiteSpec = emptySite();
-site.title = "My Magazine";
-site.pages[0].sections.push({
-  section: "hero",
-  headline: "Today's lead story",
-  cta: { label: "Read", href: "/story" },
-});
-
-// Narrow JSON loaded from disk / the wire before use:
-const data: unknown = JSON.parse(raw);
-if (isSiteSpec(data)) {
-  // data is SiteSpec here
-}
+const tickets: IncludeSection = { section: "include", partial: "tickets" };
+const site = {
+  title: "Weekend workshops",
+  nav: [{ label: "Redeem", href: "/classes" }],
+  partials: [{
+    name: "tickets",
+    sections: [{ section: "stripeCatalog", title: "Workshop tickets" }],
+  }],
+  pages: [
+    { path: "/", title: "Home", sections: [tickets] },
+    {
+      path: "/classes",
+      title: "Bookings",
+      sections: [
+        {
+          section: "scheduleClass",
+          maxWeekly: 2,
+          slots: [{ date: "2030-05-11", start: "10:00", end: "12:00", area: "Riverside" }],
+        },
+        tickets,
+      ],
+    },
+  ],
+} satisfies SiteSpec;
 ```
 
-`SectionSpec` is a discriminated union on the `section` tag (`"masthead"`,
-`"navStrip"`, `"ribbon"`, `"hero"`, `"featureSplit"`, `"storyRow"`,
-`"productGrid"`, `"richColumns"`, `"gallery"`, `"ctaBand"`, `"contact"`,
-`"prose"`, `"footer"`), so editor code gets exhaustive type narrowing.
+Narrow [`SectionSpec`](src/content.ts) by its `section` tag. `SectionTag` derives
+the supported tags from that union.
+
+- A `PartialSpec` can include other partials. The server wraps each page with
+  `header` and `footer` when present. Older sites may omit `partials`.
+- `scheduleClass` describes ticket redemption. Slot times use the site's local
+  clock. The default capacity is six. Omit `maxWeekly` or set it to zero for
+  unlimited weekly sessions.
+- `upcomingClasses` takes permitted `priceIds` and optional `areaFilters` for
+  dated checkout. `stripeCatalog` takes optional display copy. The server
+  supplies live offers, availability and Stripe products.
+
+`isSiteSpec()` checks only for a string title and a pages array. Use the
+Haskell codec to decode incoming JSON and apply defaults.
 
 ## Embedding the preview (admin page, browser)
 
@@ -107,16 +121,15 @@ solver.close();
 ## Develop
 
 ```sh
-npm run typecheck   # tsc --noEmit  -> 0 errors
-npm run build       # tsc           -> dist/
-npm test            # node --test
+npm run typecheck   # check SDK and test fixtures without emitting files
+npm run build       # emit the SDK into dist/
+npm test            # typecheck and run Node tests
 ```
 
-The test suite (`test/preview.test.ts`) always checks the content helpers. The
-solver-dependent preview assertions (two columns wide, re-home narrow, id-set
-conservation) run only when `SWW_SOLVE` points at a `stickywebwm-solve` binary;
-without it they skip cleanly:
+The optional integration tests use `SWW_RUN_GHC` to round-trip authored
+fixtures through the Haskell codec and `SWW_SOLVE` to check wide and narrow
+preview layouts with the native solver. Each test skips if its tool is unset.
 
 ```sh
-SWW_SOLVE=/path/to/stickywebwm-solve npm test
+SWW_RUN_GHC=runghc SWW_SOLVE=/path/to/stickywebwm-solve npm test
 ```

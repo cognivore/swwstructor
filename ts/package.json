@@ -18,8 +18,8 @@
   ],
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit",
-    "test": "node --test"
+    "typecheck": "tsc --project tsconfig.test.json",
+    "test": "npm run typecheck && node --test"
   },
   "keywords": [
     "swwstructor",
