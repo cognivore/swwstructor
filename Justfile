@@ -45,9 +45,9 @@ site-new SLUG DOMAIN PORT *ARGS:
 build-server:
     nix build .#swwstructor-server
 
-# Run the Haskell test suite against the local stickywebwm engine dev shell.
+# Build both Haskell packages with their test suites, using the pinned engine.
 test:
-    nix develop /Users/sweater/Github/stickywebwm -c ghc -XGHC2021 -isrc -i/Users/sweater/Github/stickywebwm/src -outputdir /tmp/sww-build -o /tmp/sww-spec test/Spec.hs && /tmp/sww-spec
+    nix build --no-link -L .#webmonad-contrib .#swwstructor-server
 
 # Typecheck + test the TypeScript client.
 ts-check:

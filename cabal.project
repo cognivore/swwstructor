@@ -3,6 +3,7 @@
 -- plain `cabal build` and the Nix build (flake input + the checked-in cabal2nix
 -- derivation, see nix/) compile the same engine. Bump both together.
 packages: .
+          ./webmonad-contrib
 
 source-repository-package
   type: git

@@ -11,6 +11,7 @@ module Swwstructor.Plugins.StripeCatalog
   ( CatalogItem (..)
   , parseCatalogJSON
   , parsePriceCatalogJSON
+  , catalogProduct
   , catalogSection
   , isPriceId
   ) where
@@ -149,16 +150,19 @@ checkedMinorUnits amount
 -- single source of truth, rendered N-wide by the engine (3 items = 3 columns).
 catalogSection :: Maybe Text -> Maybe Text -> [CatalogItem] -> SectionSpec
 catalogSection title intro items =
-  ProductGrid title intro (map productOf items)
-  where
-    productOf i =
-      Product
-        (ciName i)
-        (ciBlurb i)
-        (ciPrice i)
-        (Just (ImageRef (ciImage i) (ciName i) 1.25 300))
-        (BuyTarget (ciPriceId i))
-        (ciAvailability i)
+  ProductGrid title intro (map catalogProduct items)
+
+-- | Adapt provider metadata once, for both standalone grids and the shared
+-- catalogue used by the schedule projection.
+catalogProduct :: CatalogItem -> Product
+catalogProduct i =
+  Product
+    (ciName i)
+    (ciBlurb i)
+    (ciPrice i)
+    (Just (ImageRef (ciImage i) (ciName i) 1.25 300))
+    (BuyTarget (ciPriceId i))
+    (ciAvailability i)
 
 -- | Does a buy target name a Stripe price (a catalogue purchase) rather than
 -- a content-defined product?

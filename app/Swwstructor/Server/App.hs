@@ -11,6 +11,7 @@ module Swwstructor.Server.App
   ( Stage (..)
   , AppEnv (..)
   , swwApp
+  , swwAppWith
   ) where
 
 import Control.Exception (IOException, SomeException, try)
@@ -20,14 +21,14 @@ import Crypto.Hash (Digest, SHA256, hash)
 import qualified Data.ByteArray as BA
 import Data.Bits (testBit)
 import qualified Data.ByteString.Lazy as BL
+import Data.Char (isAscii, isAlphaNum)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', readIORef)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import Data.Maybe (fromMaybe, listToMaybe)
-import Data.Function (on)
-import Data.List (nub, nubBy, sortOn)
+import Data.List (nub)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -43,7 +44,7 @@ import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Word (Word8)
 import Network.HTTP.Client (Manager)
 import Network.HTTP.Types.Status (Status, status200, status204, status303, status400, status403, status404, status409, status500, status503)
-import Network.Wai (rawPathInfo)
+import Network.Wai (Middleware, requestMethod, pathInfo, rawPathInfo, responseLBS)
 import Network.Wai.Middleware.Autohead (autohead)
 import Network.Wai.Middleware.RequestSizeLimit
   ( defaultRequestSizeLimitSettings
@@ -62,7 +63,6 @@ import Web.Scotty
   , file
   , files
   , formParamMaybe
-  , formParams
   , get
   , header
   , html
@@ -85,61 +85,36 @@ import Swwstructor.Checkout
   )
 import Swwstructor.Content
   ( Availability (OnSale)
-  , PageSpec (PageSpec, pagePath, pageSections, pageTitle)
-  , Partial (partialSections)
-  , ScheduleProjection (ScheduleProjection)
-  , SectionSpec (Contact, ScheduleClass, StripeCatalog, UpcomingClasses)
-  , SiteSpec (siteFooter, sitePages, sitePartials, siteTheme)
-  , SlotSpec (slotArea, slotDate, slotDescription, slotEnd, slotStart, slotTaken, slotCap)
+  , PageSpec (pagePath, pageTitle)
+  , SectionSpec (Contact, ScheduleClass, UpcomingClasses)
+  , SiteSpec (siteDescription, siteFooter, sitePages, siteTheme)
+  , SlotSpec (slotArea, slotDate, slotDescription, slotEnd, slotStart)
   , allSectionsOf
   , redeemPage
   , redeemPath
   , slotIdOf
   )
-import Swwstructor.Edit
-  ( addListItem
-  , addPage
-  , addPartial
-  , addSection
-  , appendClass
-  , containerTitle
-  , deleteListItem
-  , deletePage
-  , deletePartial
-  , deleteSection
-  , isPartialPath
-  , moveSection
-  , partialNames
-  , sectionAt
-  , sectionsOf
-  , setPageTitle
-  , setSectionAt
-  , setSiteMeta
-  , setTheme
-  )
+import Swwstructor.Edit (appendClass)
+import Swwstructor.Server.Admin.Editor (editorRoutes)
 import Swwstructor.Html (Html, elAttr, esc, htmlConcat, renderHtml, rawHtml)
 import Swwstructor.Media (contentTypeFor, isSafeMediaName)
 import Swwstructor.Money (Price (..), Cents (..), Currency (GBP), currencyCode, formatPrice)
 import Swwstructor.Plugins.Stripe (siteBuyRegistry)
-import Swwstructor.Plugins.StripeCatalog (CatalogItem (ciAvailability, ciName, ciPriceId, ciSeats, ciPrice), catalogSection, isPriceId)
+import Swwstructor.Plugins.StripeCatalog (CatalogItem (ciAvailability, ciName, ciPriceId, ciSeats, ciPrice), isPriceId)
 import Swwstructor.Server.Catalog (CatalogCache, getCatalog)
+import qualified Swwstructor.Projection as Projection
+import Swwstructor.Server.Admin.Assets (serveAsset)
+import Swwstructor.Server.Admin.Operations
+  ( bookingsPageFor, checkoutsPage, VenueForm (..), parseVenueForm, venuesPageFor )
 import Swwstructor.Server.Admin
   ( adminLoginPage
-  , appendGeneratedSlots
-  , bookingsPage
+  , commandIndex, loadOverview
   , ClassDraft(..), emptyClassDraft, parseClassDraft
   , dashboardPage
   , mediaLibraryPage
-  , pageEditorPage
-  , parseSection
-  , parseTheme
-  , sectionFormPage
   , stripePage
-  , templatePage
-  , themeEditorPage
-  , venuesPage
   )
-import Swwstructor.Block (fmtSlotDay, markdownPlain, AreaFilter (..), ClassOffer (..), ClassTicketOption (..), compassFromName)
+import Swwstructor.Block (fmtSlotDay, markdownPlain, compassFromName)
 import Swwstructor.Server.Booking
   ( BookingStore
   , listCheckoutHolds
@@ -147,19 +122,18 @@ import Swwstructor.Server.Booking
   , Redemption (redSlotId, redName)
   , Ticket (tkCode, tkProduct, tkRedemption, tkPaymentRef, tkCancellation)
   , Cancellation(..), Replacement(..), recordFullRefund, saveCompensationLink, cancelSoldClass
-  , getDiscount, setDiscount, discountOf, discountPercent
+  , bookingSnapshot, setDiscount, discountOf, discountPercent
   , issueTicket
   , issueReplacement
   , isTicketCode
   , listTickets
   , newTicketCode
   , redeemTicket
-  , readReservationEmails
   , configureReservationEmails
   , queueTestEmail
   , queueMissingReservationEmails
   , retryReservationEmail
-  , CheckoutHold, HoldState (..), HoldError (HoldConflict, HoldSlotUnknown), CheckoutRequestVersion (..), CheckoutPurpose (..), checkoutPurpose, chRequestVersion, chCode, checkoutSlot, chInvitation, chPriceId, chProduct, chState, chCreatedAt, chExpiresAt, chSeats
+  , CheckoutHold, HoldState (..), HoldError (HoldConflict, HoldSlotUnknown), CheckoutRequestVersion (..), CheckoutPurpose (..), checkoutPurpose, chRequestVersion, chCode, checkoutSlot, chInvitation, chPriceId, chProduct, chState
   , beginCheckoutHold, beginGiftCheckout, beginTestGiftCheckout, lookupCheckoutHold, bookingAvailability, holdErrorMessage
   , setPreferredName
   , listPendingCheckoutHolds
@@ -177,11 +151,11 @@ import Swwstructor.Server.GiftVoucher (VoucherTemplate, fillVoucher, voucherNeed
 import Swwstructor.Server.VoucherDownloads (VoucherDownloads, fetchDownload, keepDownload)
 import Swwstructor.Server.InvitationView
   ( InvitationLanding (..), InvitationEvent (..), InvitationRow (..), InvitationDetail (..), InvitationSaleRow (..)
-  , invitationLandingPage, invitationsPage, invitationDetailPage )
-import Swwstructor.Server.ReservationEmail (parseRecipients, parseMailbox)
+  , InvitationForm (..), invitationLandingPage, invitationsPageFor, invitationDetailPage )
+import Swwstructor.Server.ReservationEmail (mailboxText, parseRecipients, parseMailbox)
 import Swwstructor.Server.Media (deleteMedia, listAssets, listMedia, resolveMedia, saveMedia)
 import Swwstructor.Server.Notify
-  ( BookingCtx (bcSiteName, bcVenueNoun, bcVenues, bcTimeZone, bcTzOffset)
+  ( BookingCtx (bcCalendarEnabled, bcSiteName, bcVenueNoun, bcVenues, bcTimeZone, bcTzOffset)
   , CalendarTicket (..)
   , CalendarStatus (..)
   , bookingIcs
@@ -191,7 +165,7 @@ import Swwstructor.Server.Notify
   , siteSlots
   )
 import Swwstructor.Server.Venues
-  ( Venue (Venue, vnName, vnMapUrl, vnCompass, vnRecipients, vnId)
+  ( Venue (vnName, vnMapUrl, vnCompass, vnRecipients, vnId)
   , VenueStore
   , deleteVenue
   , listVenues
@@ -209,7 +183,7 @@ import Swwstructor.Server.SecretStore
   , saveBundle
   , secretText
   )
-import Swwstructor.Server.Store (SiteStore, modifySite, readSite, withSite, editSchedule)
+import Swwstructor.Server.Store (SiteStore, readSite, withSite, editSchedule)
 import Swwstructor.Server.PaymentCodes
   ( PaymentCode (..), PaymentCodeStore, newPaymentCode, isPaymentCode
   , lookupPaymentCode, issuePaymentCode, selectPaymentPreview
@@ -228,11 +202,12 @@ import Swwstructor.Server.DirectStripe
   )
 import Swwstructor.Server.DirectBooking
   ( DirectBooking (..), CheckoutProgress (..), resumeCheckout, confirmPayment, applySession )
-import Swwstructor.Site (Analytics, messagePage, renderFullPage, renderStageWith, renderStaticPage, simplePage)
+import Swwstructor.Site (Analytics, messagePage, renderStageWith, simplePage)
+import qualified Swwstructor.Site as Site
 import Swwstructor.Server.Insights (Rejection (ForeignOrigin), parseBeacon, siteRoutes, summarise)
 import Swwstructor.Server.InsightsStore (Ingest (..), InsightsStore, Refusal (..), loadDays, noteRefusal, recordSummary, refusalCounts)
 import Swwstructor.Server.InsightsView (InsightsState (..), bookingFacts, insightsPage, rangeDays, rangeFromParam)
-import Swwstructor.Templates (Section (secLayout), expandSection, renderSections, resolvedSection)
+import Swwstructor.Templates (Section (secLayout), resolvedSection, resolvePage)
 import Swwstructor.Theme (Theme)
 import StickyWM
   ( JSON (JArr, JNum, JObj, JStr)
@@ -246,8 +221,42 @@ import StickyWM
   , (.:?)
   )
 
-data Stage = Test | Prod
-  deriving (Eq, Show)
+data Stage = Test | Prod | Showcase Text [CatalogItem]
+  deriving Eq
+
+instance Show Stage where
+  show Test = "Test"
+  show Prod = "Prod"
+  show Showcase{} = "Showcase"
+
+-- | Deny unknown effects before route dispatch. Rehearsals can only change
+-- local content and manage an isolated timetable. Even requests bypassing
+-- the reverse proxy cannot submit a payment or configure real credentials.
+showcaseOnly :: Middleware
+showcaseOnly app req respond
+  | requestMethod req `elem` ["GET","HEAD"], safeRead (pathInfo req) = app req respond
+  | requestMethod req == "POST", local (pathInfo req) = app req respond
+  | otherwise = respond (responseLBS status403 [("Content-Type","text/plain; charset=utf-8"),("Cache-Control","no-store")]
+      "This action is disabled in the private preview.")
+  where
+    safeRead [] = True
+    safeRead [p] = p `notElem` ["success","cancel","email-challenge"]
+    safeRead (dir:_) = dir `elem` ["assets","media","fonts","admin"]
+    local ["layout"] = True
+    local ["admin",action] = action `elem` ["login","logout","site","section","theme","upload"]
+    local ["admin",group,action] = case group of
+      "page" -> action `elem` ["new","delete","title"]
+      "section" -> action `elem` ["new","delete","move"]
+      "partial" -> action `elem` ["new","delete","share","place"]
+      "history" -> action == "restore"
+      "media" -> action == "delete"
+      "bookings" -> action `elem` ["create","slot"]
+      "venues" -> action `elem` ["save","delete"]
+      _ -> False
+    local ["admin","editor","v1",action] = action `elem` ["preview","generate"]
+    local ["admin","editor","v1","drafts",_] = True
+    local ["admin","editor","v1","drafts",_,"archive"] = True
+    local _ = False
 
 -- | Everything a request handler needs. The site itself lives in 'aeStore'
 -- (mutable + persisted), so content edits are immediately live.
@@ -312,58 +321,24 @@ currentSite env = liftIO (readSite (aeStore env))
 -- rendering uses THIS; the admin editor sees the raw markers (it edits their
 -- title/intro/slots, never the injected live data).
 currentSiteResolved :: AppEnv -> ActionM SiteSpec
-currentSiteResolved env = do
-  site0 <- currentSite env
-  items <- if anySection needsCatalog site0 then liftIO (fetchCatalogFor env) else pure []
+currentSiteResolved env = currentSite env >>= resolveSite env
+
+-- Both public pages and unpublished previews use the same interpreter.
+resolveSite :: AppEnv -> SiteSpec -> ActionM SiteSpec
+resolveSite env site0 = do
+  items <- if Projection.needsCatalogue site0 then liftIO (fetchCatalogFor env) else pure []
   slots <- liftIO (bookingAvailability (aeBookings env) (siteSlots site0))
   venues <- liftIO (bcVenues (aeBookingCtx env))
   now <- liftIO getCurrentTime
-  let visible = filter (slotIsUpcoming (aeBookingCtx env) now) slots
-      decorate s = s {slotArea = venueLocation venues (slotArea s)}
-      -- one venue lookup for both card kinds, on the authored area
-      compassOf s = vnCompass =<< venueForArea venues (slotArea s)
-      resolveFilter f = f {afArea = venueLocation venues (afArea f)}
-      -- the redemption form's venue chips are the booking widgets' own
-      venueChips = nubBy ((==) `on` afArea) [resolveFilter f | UpcomingClasses _ _ _ fs _ <- allSectionsOf site0, f <- fs]
-      fill (StripeCatalog title intro) | not (null items) = catalogSection title intro items
-      fill (ScheduleClass title intro weekly ss _) =
-        -- 'visible' repeats a class listed by two schedule sections; a
-        -- section shows each of its own classes once
-        let shown = nubBy ((==) `on` slotIdOf) [s | s <- visible, slotIdOf s `elem` map slotIdOf ss]
-         in ScheduleClass title intro weekly (map decorate shown)
-              (ScheduleProjection (M.fromList [(slotIdOf s, c) | s <- shown, Just c <- [compassOf s]]) venueChips)
-      fill (UpcomingClasses title intro prices filters _) =
-        UpcomingClasses title intro prices (map resolveFilter filters)
-          [ ClassOffer (decorate s) options (compassOf s)
-          | s <- sortOn (\slot -> (slotDate slot, slotStart slot)) visible
-          , slotTaken s < slotCap s
-          , weeklyAllows (siteMaxWeekly site0) slots s
-          , let options = sortOn ctoSeats
-                  [ ClassTicketOption (ciPriceId item) (ciPrice item) seats
-                  | item <- items, ciPriceId item `elem` prices, ciAvailability item == OnSale
-                  , Just seats <- [ordinarySeats (ciSeats item)], seats <= slotCap s - slotTaken s
-                  ]
-          , not (null options)
-          ]
-      fill other = other
-  pure (mapAllSections fill site0)
-  where
-    needsCatalog StripeCatalog{} = True
-    needsCatalog UpcomingClasses{} = True
-    needsCatalog _ = False
+  let venue area = Projection.Location (venueLocation venues area) (vnCompass =<< venueForArea venues area)
+      snapshot = Projection.Snapshot (map (Projection.catalogListing ordinarySeats) items)
+                   slots (slotIsUpcoming (aeBookingCtx env) now) venue
+  pure (Projection.projectSite snapshot site0)
 
 ordinarySeats :: Text -> Maybe Int
 ordinarySeats value = case reads (T.unpack value) of
   [(n, "")] | n == 1 || n == 2 -> Just n
   _ -> Nothing
-
-weeklyAllows :: Int -> [SlotSpec] -> SlotSpec -> Bool
-weeklyAllows maximumClasses slots chosen = maximumClasses <= 0 || slotTaken chosen > 0 ||
-  length [() | s <- slots, weekOf (slotDate s) == weekOf (slotDate chosen), slotTaken s > 0] < maximumClasses
-  where
-    weekOf date = case reads (T.unpack date) of
-      [(day, "")] -> let (year, week, _) = toWeekDate day in (year, week)
-      _ -> (0, 0)
 
 -- Current London civil time includes BST automatically. Other deployments
 -- retain their explicitly configured offset. All class times are local.
@@ -388,23 +363,12 @@ slotIsUpcoming ctx now slot =
           _ -> 0
 
 fetchCatalogFor :: AppEnv -> IO [CatalogItem]
+fetchCatalogFor env | Showcase _ items <- aeStage env = pure items
 fetchCatalogFor env =
   getCatalog
     (aeCatalog env)
     (aeManager env)
     (sbStripeSk <$> loadBundle (aeSecretFile env) (aeMasterKey env))
-
-anySection :: (SectionSpec -> Bool) -> SiteSpec -> Bool
-anySection p site =
-  any (any p . pageSections) (sitePages site)
-    || any (any p . partialSections) (sitePartials site)
-
-mapAllSections :: (SectionSpec -> SectionSpec) -> SiteSpec -> SiteSpec
-mapAllSections f site =
-  site
-    { sitePages = [pg {pageSections = map f (pageSections pg)} | pg <- sitePages site]
-    , sitePartials = [pt {partialSections = map f (partialSections pt)} | pt <- sitePartials site]
-    }
 
 pageByPath :: SiteSpec -> Text -> Maybe PageSpec
 pageByPath site p = lookup (normPagePath p) [(normPagePath (pagePath pg), pg) | pg <- sitePages site]
@@ -428,7 +392,15 @@ publicPage site p = case pageByPath site p of
 -- ---------------------------------------------------------------------------
 
 swwApp :: AppEnv -> ScottyM ()
-swwApp env = do
+swwApp = swwAppWith Site.defaultPublication
+
+swwAppWith :: Site.Publication -> AppEnv -> ScottyM ()
+swwAppWith publication env = do
+  let style = aeSiteDir env </> "site.css"
+      styled = Site.publicationStyle publication == Just "/assets/site.css"
+  case aeStage env of
+    Showcase{} -> middleware showcaseOnly
+    _ -> pure ()
   -- Bound request bodies before any parser sees them (DoS guard for the
   -- unauthenticated /layout and /stripe/webhook endpoints). The admin uploader
   -- gets a larger budget; everything else stays tight.
@@ -454,27 +426,37 @@ swwApp env = do
 
   get "/health" (text "ok")
 
-  get "/" (servePage env "/")
+  get "/" (servePage publication env "/")
+  when styled $ get "/assets/site.css" $ do
+    setHeader "Content-Type" "text/css; charset=utf-8"
+    setHeader "X-Content-Type-Options" "nosniff"
+    setHeader "Cache-Control" "no-cache"
+    file style
 
   -- Owner-uploaded media (the admin's photo library) and, as a fallback when
   -- no reverse proxy serves them, the deployed template's static assets.
   get "/media/:file" (serveMediaFile env)
   get "/assets/:file" (serveAssetFile env)
-  -- Fixed, same-origin font assets keep private invitation URLs away from
-  -- third-party font services. Versioned names are the entire allowlist.
+  -- Only the deployed template supplies WOFF2 files. Legacy, immutable
+  -- versioned fonts may also be found in the data directory.
   get "/fonts/:file" $ do
     name <- captureParam "file"
-    if name `elem` (["okashi-cormorant-garamond-v1.ttf", "okashi-inter-v1.ttf", "okashi-noto-serif-jp-v1.ttf"] :: [Text])
-      then do
-        let fontPath = aeDataDir env </> "fonts" </> T.unpack name
-        exists <- liftIO (doesFileExist fontPath)
-        if exists then do
-          setHeader "Content-Type" "font/ttf"
-          setHeader "Cache-Control" "public, max-age=31536000, immutable"
-          setHeader "X-Content-Type-Options" "nosniff"
-          file fontPath
-        else status status404 >> text "Font not found."
-      else status status404 >> text "Font not found."
+    let path root = root </> "fonts" </> T.unpack name
+        legacy = name `elem` ["okashi-cormorant-garamond-v1.ttf", "okashi-inter-v1.ttf", "okashi-noto-serif-jp-v1.ttf"]
+        modern = case T.stripSuffix ".woff2" name of
+          Just stem -> not (T.null stem) && T.length stem <= 80
+            && T.all (\c -> isAscii c && (isAlphaNum c || c == '-' || c == '_')) stem
+          Nothing -> False
+        missing = status status404 >> text "Font not found."
+    if not (modern || legacy) then missing else do
+      deployed <- liftIO (doesFileExist (path (aeSiteDir env)))
+      let fontPath = path (if legacy && not deployed then aeDataDir env else aeSiteDir env)
+      exists <- liftIO (doesFileExist fontPath)
+      if not exists then missing else do
+        setHeader "Content-Type" (if modern then "font/woff2" else "font/ttf")
+        setHeader "Cache-Control" (if modern then "no-cache" else "public, max-age=31536000, immutable")
+        setHeader "X-Content-Type-Options" "nosniff"
+        file fontPath
 
   get "/layout" $ do
     mw <- queryParamMaybe "w"
@@ -516,17 +498,25 @@ swwApp env = do
   post "/insights" (handleInsightReport env)
 
   -- Admin: auth
+  get "/admin/assets/:asset" serveAsset
   get "/admin/login" $ do
     site <- currentSite env
     htmlOf (adminLoginPage (siteTheme site) Nothing)
   post "/admin/login" (handleLogin env)
-  get "/admin/logout" $ do
-    liftIO (modifyIORef' (aeSession env) (+ 1)) -- revoke every live session cookie
-    setHeader "Set-Cookie" (TL.fromStrict (clearCookie env))
-    redirect "/admin/login"
+  post "/admin/logout" $ adminGate env $ do
+    ours <- sameOrigin env
+    if not ours then status status403 >> text "Sign out from Studio on this site." else do
+      liftIO (modifyIORef' (aeSession env) (+ 1))
+      setHeader "Set-Cookie" (TL.fromStrict (clearCookie env))
+      redirect "/admin/login"
 
   -- Admin: content editor (all gated)
   get "/admin" (adminGate env (dashboard env Nothing))
+  get "/admin/environment.json" $ adminGate env $
+    jsonOut (JObj (("schema",JStr "studio.environment.v1") : case aeStage env of
+      Showcase name _ -> [("mode",JStr "showcase"), ("label",JStr (T.unpack name))]
+      _ -> [("mode",JStr "connected")]))
+  get "/admin/commands.json" (adminGate env (currentSite env >>= jsonOut . commandIndex))
   get "/admin/checkouts" (adminGate env (handleCheckouts env))
   get "/admin/invitations" (adminGate env (handleInvitations env Nothing))
   post "/admin/invitations" (invitationAdminGate env (handleInvitationCreate env))
@@ -537,18 +527,9 @@ swwApp env = do
   get "/admin/invitations/:id/invitation.pdf" (adminGate env (handleInvitationArtifact env ArtifactPdf SharedInvitation))
   get "/admin/invitations/:id/personal.png" (adminGate env (handleInvitationArtifact env ArtifactPng PersonalInvitation))
   get "/admin/invitations/:id/personal.pdf" (adminGate env (handleInvitationArtifact env ArtifactPdf PersonalInvitation))
-  post "/admin/site" (adminGate env (handleSiteMeta env))
-  post "/admin/page/new" (adminGate env (handlePageNew env))
-  post "/admin/page/delete" (adminGate env (handlePageDelete env))
-  post "/admin/page/title" (adminGate env (handlePageTitle env))
-  get "/admin/page" (adminGate env (handlePageEditor env))
-  post "/admin/section/new" (adminGate env (handleSectionNew env))
-  get "/admin/section" (adminGate env (handleSectionForm env))
-  post "/admin/section" (adminGate env (handleSectionSave env))
-  post "/admin/section/delete" (adminGate env (handleSectionDelete env))
-  post "/admin/section/move" (adminGate env (handleSectionMove env))
-  get "/admin/theme" (adminGate env (handleThemeForm env Nothing))
-  post "/admin/theme" (adminGate env (handleThemeSave env))
+  editorRoutes publication (aeStore env) (occupiedSlotIds (aeBookings env)) (resolveSite env)
+    (adminGate env) (sameOrigin env)
+    (listMedia (aeDataDir env)) (listAssets (aeSiteDir env))
   get "/admin/stripe" (adminGate env (handleStripe env Nothing))
   get "/admin/bookings" $ adminGate env $ do
     created <- queryParamMaybe "created"
@@ -572,29 +553,27 @@ swwApp env = do
   post "/admin/upload" (adminGate env (handleUpload env))
   post "/admin/media/delete" (adminGate env (handleMediaDelete env))
   get "/admin/preview.json" (adminGate env (handlePreviewJson env))
-  -- the template engine: partials (header/footer + reusable includes)
-  get "/admin/template" (adminGate env (handleTemplate env Nothing))
-  post "/admin/partial/new" (adminGate env (handlePartialNew env))
-  post "/admin/partial/delete" (adminGate env (handlePartialDelete env))
-  get "/admin/render" (adminGate env (handleRender env))
-
   -- The single-segment catch-all MUST be last.
   get "/:slug" $ do
     slug <- captureParam "slug"
-    servePage env ("/" <> slug)
+    servePage publication env ("/" <> slug)
 
 -- ---------------------------------------------------------------------------
 -- Public rendering
 -- ---------------------------------------------------------------------------
 
-servePage :: AppEnv -> Text -> ActionM ()
-servePage env path = do
-  ensureBookingCookie env
+servePage :: Site.Publication -> AppEnv -> Text -> ActionM ()
+servePage publication env path = do
+  mode <- case aeStage env of
+    Showcase{} -> pure Site.Showcase
+    _ -> ensureBookingCookie env >> pure (Site.Public (aeAnalytics env))
   site <- currentSiteResolved env
   case publicPage site path of
     -- resolvedSection applies the template engine: header + body (includes
     -- expanded) + footer.
-    Just pg -> htmlOf (renderFullPage (siteTheme site) (aeAnalytics env) (pageTitle pg) (siteFooter site) (resolvedSection site pg) defaultVp)
+    Just pg -> htmlOf (Site.renderPublication
+        publication {Site.publicationPath = path, Site.publicationDescription = Just (siteDescription site)}
+        mode (siteTheme site) (pageTitle pg) (siteFooter site) (resolvePage site pg))
     Nothing -> do
       status status404
       htmlOf (simplePage (siteTheme site) (aeAnalytics env) "Not found" "That page does not exist.")
@@ -605,9 +584,6 @@ serveStage env path width overrides = do
   case publicPage site path of
     Just pg -> htmlOf (renderStageWith (siteTheme site) overrides (resolvedSection site pg) (Viewport width 900))
     Nothing -> status status404 >> text "no such page"
-
-defaultVp :: Viewport
-defaultVp = Viewport 1180 900
 
 -- ---------------------------------------------------------------------------
 -- Visitor insights
@@ -1651,128 +1627,23 @@ handleMediaDelete env = do
 -- Admin: content editor handlers
 -- ---------------------------------------------------------------------------
 
+-- Use the same cached catalogue as the shop, only when a dated offer
+-- actually needs it. A gift-only site can use the schedule independently.
+adminClassListings :: AppEnv -> SiteSpec -> (SlotSpec -> Bool) -> ActionM [Projection.Listing]
+adminClassListings env site upcoming
+  | any upcoming (siteSlots site)
+  , or [not (null ids) | UpcomingClasses _ _ ids _ _ <- allSectionsOf site] =
+      map (Projection.catalogListing ordinarySeats) <$> liftIO (fetchCatalogFor env)
+  | otherwise = pure []
+
 dashboard :: AppEnv -> Maybe Text -> ActionM ()
 dashboard env mfl = do
   site <- currentSite env
-  htmlOf (dashboardPage site mfl)
-
-handleSiteMeta :: AppEnv -> ActionM ()
-handleSiteMeta env = do
-  title <- fromMaybe "" <$> formParamMaybe "title"
-  desc <- fromMaybe "" <$> formParamMaybe "description"
-  _ <- liftIO (modifySite (aeStore env) (setSiteMeta title desc))
-  redirect "/admin"
-
-handlePageNew :: AppEnv -> ActionM ()
-handlePageNew env = do
-  path <- fromMaybe "" <$> formParamMaybe "path"
-  title <- fromMaybe "" <$> formParamMaybe "title"
-  if T.null (T.strip path)
-    then redirect "/admin"
-    else do
-      _ <- liftIO (modifySite (aeStore env) (addPage path (if T.null (T.strip title) then path else title)))
-      redirect "/admin"
-
-handlePageDelete :: AppEnv -> ActionM ()
-handlePageDelete env = do
-  path <- fromMaybe "/" <$> formParamMaybe "path"
-  _ <- liftIO (modifySite (aeStore env) (deletePage path))
-  redirect "/admin"
-
-handlePageTitle :: AppEnv -> ActionM ()
-handlePageTitle env = do
-  path <- fromMaybe "/" <$> formParamMaybe "path"
-  title <- fromMaybe "" <$> formParamMaybe "title"
-  _ <- liftIO (modifySite (aeStore env) (setPageTitle path title))
-  redirect (TL.fromStrict ("/admin/page?path=" <> path))
-
-handlePageEditor :: AppEnv -> ActionM ()
-handlePageEditor env = do
-  path <- fromMaybe "/" <$> queryParamMaybe "path"
-  site <- currentSite env
-  if isPartialPath path
-    then -- a partial/header/footer: edit it with the same UI via a synthetic page
-      htmlOf (pageEditorPage path (PageSpec path (containerTitle path site) (sectionsOf path site)) Nothing)
-    else case pageByPath site path of
-      Just pg -> htmlOf (pageEditorPage path pg Nothing)
-      Nothing -> redirect "/admin"
-
-handleSectionNew :: AppEnv -> ActionM ()
-handleSectionNew env = do
-  path <- fromMaybe "/" <$> formParamMaybe "path"
-  kind <- fromMaybe "prose" <$> formParamMaybe "kind"
-  _ <- liftIO (modifySite (aeStore env) (addSection path kind))
-  site <- currentSite env
-  let n = length (sectionsOf path site)
-  redirect (TL.fromStrict ("/admin/section?path=" <> path <> "&i=" <> T.pack (show (max 0 (n - 1)))))
-
-handleSectionForm :: AppEnv -> ActionM ()
-handleSectionForm env = do
-  path <- fromMaybe "/" <$> queryParamMaybe "path"
-  i <- fromMaybe 0 <$> queryParamMaybe "i"
-  site <- currentSite env
-  case sectionAt path i site of
-    Just sec -> htmlOf (sectionFormPage (partialNames site) path i sec Nothing)
-    Nothing -> redirect (TL.fromStrict ("/admin/page?path=" <> path))
-
-handleSectionSave :: AppEnv -> ActionM ()
-handleSectionSave env = do
-  path <- fromMaybe "/" <$> queryParamMaybe "path"
-  i <- fromMaybe 0 <$> queryParamMaybe "i"
-  action <- fromMaybe "save" <$> formParamMaybe "action"
-  ps <- formParams
-  site <- currentSite env
-  case sectionAt path i site of
-    Nothing -> redirect (TL.fromStrict ("/admin/page?path=" <> path))
-    Just old -> do
-      let parsed = parseSection old ps
-          newSec
-            | action == "gen-slots" = appendGeneratedSlots ps parsed
-            | otherwise = applyAction action parsed
-      _ <- liftIO (modifySite (aeStore env) (setSectionAt path i newSec))
-      redirect (TL.fromStrict ("/admin/section?path=" <> path <> "&i=" <> T.pack (show i)))
-  where
-    applyAction a sec
-      | a == "save" = sec
-      | "add-" `T.isPrefixOf` a = addListItem (T.drop 4 a) sec
-      | "del-" `T.isPrefixOf` a =
-          case parseDel (T.drop 4 a) of
-            Just (ln, j) -> deleteListItem ln j sec
-            Nothing -> sec
-      | otherwise = sec
-    parseDel s =
-      let (a, b) = T.breakOnEnd "-" s
-       in case (T.stripSuffix "-" a, readIntT b) of
-            (Just ln, Just j) -> Just (ln, j)
-            _ -> Nothing
-
-handleSectionDelete :: AppEnv -> ActionM ()
-handleSectionDelete env = do
-  path <- fromMaybe "/" <$> formParamMaybe "path"
-  i <- fromMaybe 0 <$> formParamMaybe "i"
-  _ <- liftIO (modifySite (aeStore env) (deleteSection path i))
-  redirect (TL.fromStrict ("/admin/page?path=" <> path))
-
-handleSectionMove :: AppEnv -> ActionM ()
-handleSectionMove env = do
-  path <- fromMaybe "/" <$> formParamMaybe "path"
-  i <- fromMaybe 0 <$> formParamMaybe "i"
-  d <- fromMaybe 0 <$> formParamMaybe "d"
-  _ <- liftIO (modifySite (aeStore env) (moveSection path i d))
-  redirect (TL.fromStrict ("/admin/page?path=" <> path))
-
-handleThemeForm :: AppEnv -> Maybe Text -> ActionM ()
-handleThemeForm env mfl = do
-  site <- currentSite env
-  htmlOf (themeEditorPage (siteTheme site) mfl)
-
-handleThemeSave :: AppEnv -> ActionM ()
-handleThemeSave env = do
-  ps <- formParams
-  site <- currentSite env
-  let th' = parseTheme (siteTheme site) ps
-  _ <- liftIO (modifySite (aeStore env) (setTheme th'))
-  htmlOf (themeEditorPage th' (Just "Saved."))
+  now <- liftIO getCurrentTime
+  let upcoming = slotIsUpcoming (aeBookingCtx env) now
+  listings <- adminClassListings env site upcoming
+  overview <- liftIO (loadOverview (aeBookings env) (aeInsights env) site upcoming listings)
+  htmlOf (dashboardPage site overview mfl)
 
 handlePreviewJson :: AppEnv -> ActionM ()
 handlePreviewJson env = do
@@ -1783,34 +1654,6 @@ handlePreviewJson env = do
       setHeader "Content-Type" "application/json; charset=utf-8"
       raw (TLE.encodeUtf8 (TL.pack (encode (documentToJSON (secLayout (resolvedSection site pg))))))
     Nothing -> status status404 >> text "no such page"
-
--- | Standalone render of a container's own sections (a partial / header /
--- footer), so the editor's live preview works for things that have no public
--- URL. Includes inside the partial are expanded; the page header/footer are NOT
--- wrapped around it (you are previewing the block itself).
-handleRender :: AppEnv -> ActionM ()
-handleRender env = do
-  path <- fromMaybe "/" <$> queryParamMaybe "path"
-  site <- currentSiteResolved env
-  let expanded = concatMap (expandSection site []) (sectionsOf path site)
-  htmlOf (renderStaticPage (siteTheme site) (containerTitle path site) (renderSections expanded) defaultVp)
-
-handleTemplate :: AppEnv -> Maybe Text -> ActionM ()
-handleTemplate env mfl = do
-  site <- currentSite env
-  htmlOf (templatePage site mfl)
-
-handlePartialNew :: AppEnv -> ActionM ()
-handlePartialNew env = do
-  name <- fromMaybe "" <$> formParamMaybe "name"
-  _ <- liftIO (modifySite (aeStore env) (addPartial (T.strip name)))
-  redirect "/admin/template"
-
-handlePartialDelete :: AppEnv -> ActionM ()
-handlePartialDelete env = do
-  name <- fromMaybe "" <$> formParamMaybe "name"
-  _ <- liftIO (modifySite (aeStore env) (deletePartial name))
-  redirect "/admin/template"
 
 -- ---------------------------------------------------------------------------
 -- Admin: auth + Stripe keys
@@ -1954,14 +1797,18 @@ sumInvitationMoney :: (InvitationPurchase -> Price) -> [InvitationPurchase] -> P
 sumInvitationMoney project sales = Price (Cents (sum [n | sale <- sales, let Price (Cents n) _ = project sale])) GBP
 
 handleInvitations :: AppEnv -> Maybe Text -> ActionM ()
-handleInvitations env message = do
+handleInvitations env = renderInvitations env Nothing
+
+renderInvitations :: AppEnv -> Maybe InvitationForm -> Maybe Text -> ActionM ()
+renderInvitations env draft message = do
   invitationHeaders
   invitations <- liftIO (listInvitations (aeBookings env))
   sales <- liftIO (listInvitationPurchases (aeBookings env))
   site <- currentSite env
   now <- liftIO getCurrentTime
   epoch <- liftIO (readIORef (aeSession env))
-  let events = [(slotIdOf slot, slotLabel slot) | slot <- siteSlots site, slotIsUpcoming (aeBookingCtx env) now slot]
+  let events = [(slotIdOf slot, invitationSlotLabel slot <> " · " <> slotArea slot)
+               | slot <- siteSlots site, slotIsUpcoming (aeBookingCtx env) now slot]
       row invitation =
         let purchases = invitationSales invitation sales
         in InvitationRow
@@ -1971,7 +1818,7 @@ handleInvitations env message = do
           , irGross = sumInvitationMoney ipPaidPrice purchases
           , irFee = sumInvitationMoney (Inv.iaReferralFee . ipAttribution) purchases
           , irDetailHref = invitationPath invitation }
-  htmlOf (invitationsPage (invitationCsrf env epoch) events (map row (reverse invitations)) message)
+  htmlOf (invitationsPageFor draft (invitationCsrf env epoch) events (map row (reverse invitations)) message)
 
 handleInvitationCreate :: AppEnv -> ActionM ()
 handleInvitationCreate env = do
@@ -1992,21 +1839,27 @@ handleInvitationCreate env = do
         "general" -> Just Inv.GeneralTicket
         "event" -> Inv.EventTicket <$> slotById (filter (slotIsUpcoming (aeBookingCtx env) now) (siteSlots site)) sid
         _ -> Nothing
+      -- Current clients post amounts, while old forms may post a named tier.
+      -- Only re-render ordinary form fields, never the submitted CSRF token.
+      shownAmount field = either (const "") (T.dropWhile (== '£') . formatPrice . field) tier
+      input = InvitationForm name (fromMaybe (shownAmount Inv.tierPrice) ticketPrice)
+                (fromMaybe (shownAmount Inv.tierReferralFee) referralFee) scopeText sid
+      reject code why = status code >> renderInvitations env (Just input) (Just why)
   case (tier, scope) of
     (Right chosenTier, Just chosenScope) -> case Inv.mkInvitationDraft name chosenTier chosenScope of
-      Left failure -> status status400 >> handleInvitations env (Just (Inv.invitationErrorMessage failure))
+      Left failure -> reject status400 (Inv.invitationErrorMessage failure)
       Right draft -> do
         price <- liftIO (aeInvitationPrice env chosenTier)
         case price of
-          Left _ -> status status503 >> handleInvitations env (Just "The invitation price couldn't be checked with Stripe. Please try again shortly; no invitation was created.")
+          Left _ -> reject status503 "Stripe could not confirm the price. No invitation was created. Please try again shortly."
           Right _ -> do
             saved <- liftIO (tryStorage (createInvitation (aeBookings env) draft))
             case saved of
               Right (Right invitation) -> status status303 >> setHeader "Location" (TL.fromStrict (invitationPath invitation))
-              Right (Left failure) -> status status400 >> handleInvitations env (Just (Inv.invitationErrorMessage failure))
-              Left _ -> status status503 >> handleInvitations env (Just "The invitation couldn't be saved. Please try again shortly.")
-    (Left reason, _) -> status status400 >> handleInvitations env (Just reason)
-    (_, Nothing) -> status status400 >> handleInvitations env (Just "Choose a valid upcoming date or a general ticket.")
+              Right (Left failure) -> reject status400 (Inv.invitationErrorMessage failure)
+              Left _ -> reject status503 "The invitation couldn't be saved. Please try again shortly."
+    (Left reason, _) -> reject status400 reason
+    (_, Nothing) -> reject status400 "Choose an upcoming class or a transferable ticket."
 
 findAdminInvitation :: AppEnv -> ActionM Inv.Invitation
 findAdminInvitation env = do
@@ -2026,7 +1879,10 @@ handleInvitationDetail env = do
       saleRow purchase = InvitationSaleRow
         { isrPurchasedAt = ipConfirmedAt purchase, isrCode = tkCode (ipTicket purchase)
         , isrPaymentReference = tkPaymentRef (ipTicket purchase)
-        , isrStatus = maybe "Ticket ready to redeem" (const "Class booked") (tkRedemption (ipTicket purchase))
+        , isrStatus = case tkCancellation (ipTicket purchase) of
+            Attending -> maybe "Ticket ready to redeem" (const "Class booked") (tkRedemption (ipTicket purchase))
+            AwaitingRefund -> "Awaiting refund"
+            _ -> "Refunded"
         , isrPrice = ipPaidPrice purchase, isrFee = Inv.iaReferralFee (ipAttribution purchase) }
   htmlOf (invitationDetailPage InvitationDetail
     { idName = Inv.invitationReferrer invitation, idTier = invitationTierLabel (Inv.invitationTier invitation)
@@ -2080,6 +1936,10 @@ handleInvitationArtifact env format style = do
 
 adminGate :: AppEnv -> ActionM () -> ActionM ()
 adminGate env act = do
+  setHeader "Cache-Control" "private, no-store"
+  setHeader "Referrer-Policy" "same-origin"
+  setHeader "X-Content-Type-Options" "nosniff"
+  setHeader "Content-Security-Policy" "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
   mcookie <- header "Cookie"
   epoch <- liftIO (readIORef (aeSession env))
   if maybe False (cookieHasToken (sessionToken env epoch) . TL.toStrict) mcookie
@@ -2113,14 +1973,15 @@ handleBookings env = renderBookings env emptyClassDraft
 renderBookings :: AppEnv -> ClassDraft -> Maybe Text -> ActionM ()
 renderBookings env draft mfl = do
   site <- currentSite env
-  tickets <- liftIO (listTickets (aeBookings env))
+  snapshot <- liftIO (bookingSnapshot (aeBookings env) (siteSlots site))
   bundle <- liftIO (loadBundle (aeSecretFile env) (aeMasterKey env))
-  emails <- liftIO (readReservationEmails (aeBookings env))
   epoch <- liftIO (readIORef (aeSession env))
-  occupied <- liftIO (occupiedSlotIds (aeBookings env))
-  discount <- liftIO (getDiscount (aeBookings env))
   venues <- liftIO (listVenues (aeVenues env))
-  htmlOf (bookingsPage tickets occupied discount (siteSlots site) venues draft bundle emails (reservationEmailCsrf env epoch) mfl)
+  now <- liftIO getCurrentTime
+  let ctx = aeBookingCtx env
+  listings <- adminClassListings env site (slotIsUpcoming ctx now)
+  htmlOf (bookingsPageFor (utctDay now) (slotIsUpcoming ctx now) (bcCalendarEnabled ctx) snapshot site listings
+            venues draft bundle (reservationEmailCsrf env epoch) mfl)
 
 handleCreateClass :: AppEnv -> ActionM ()
 handleCreateClass env = do
@@ -2234,30 +2095,16 @@ handleSlotEdit env = do
           let edit (ScheduleClass title intro weekly ss compasses) = ScheduleClass title intro weekly
                 (concatMap (\s -> if slotIdOf s == sid then replacement else [s]) ss) compasses
               edit other = other
-          Right (mapAllSections edit site)
+          Right (Projection.mapAllSections edit site)
       case result of
         Left why -> status status409 >> handleBookings env (Just why)
         Right () -> status status303 >> setHeader "Location" "/admin/bookings#slots"
 
 handleCheckouts :: AppEnv -> ActionM ()
 handleCheckouts env = do
-  site <- currentSite env
   holds <- liftIO (listPendingCheckoutHolds (aeBookings env))
   now <- floor . utcTimeToPOSIXSeconds <$> liftIO getCurrentTime
-  setHeader "Cache-Control" "private, no-store"
-  htmlOf (messagePage (siteTheme site) Nothing "Checkouts holding places" $
-    para "These purchases have not been confirmed yet. Their places are held until Stripe confirms payment or expiry. The service checks them automatically every minute." <>
-    (if null holds then para "No pending checkouts." else htmlConcat (map (entry now) holds)) <>
-    elAttr "p" [] (elAttr "a" [("href", "/admin/bookings"), ("class", "sww-link")] (esc "Back to bookings")))
-  where
-    entry now hold = elAttr "div" [("style", "border-top:1px solid;padding:1rem 0")] $
-      para (chCode hold <> ": " <> maybe "Transferable ticket" slotLabel (checkoutSlot hold) <> ", " <> chSeats hold <> " place(s)") <>
-      para ("Started: " <> chCreatedAt hold <> ". Stripe price: " <> chPriceId hold <> ".") <>
-      para (case chState hold of
-        HoldCreating | now > chExpiresAt hold + 22 * 3600 -> "Operator action required: checkout creation is unresolved beyond its safe retry window. Check Stripe using this ticket reference before releasing capacity; do not create a replacement purchase."
-        HoldCreating -> "Checkout creation is being reconciled. Its request identity is retained so retries cannot duplicate the purchase."
-        HoldCheckout sid _ -> "Awaiting payment or verified expiry. Stripe session: " <> sid
-        _ -> "Reconciliation completed; refresh this page.")
+  htmlOf (checkoutsPage now holds)
 
 reservationEmailCsrf :: AppEnv -> Integer -> Text
 reservationEmailCsrf env epoch = T.pack (show (hash (TE.encodeUtf8 ("reservation-emails:" <> sessionToken env epoch)) :: Digest SHA256))
@@ -2329,13 +2176,13 @@ reservationEmailsRedirect :: ActionM ()
 reservationEmailsRedirect = status status303 >> setHeader "Location" "/admin/bookings#reservation-emails"
 
 handleVenues :: AppEnv -> Maybe Text -> ActionM ()
-handleVenues env mfl = do
+handleVenues env = renderVenues env Nothing
+
+renderVenues :: AppEnv -> Maybe VenueForm -> Maybe Text -> ActionM ()
+renderVenues env draft mfl = do
   site <- currentSite env
   venues <- liftIO (listVenues (aeVenues env))
-  let areas = dedupe [slotArea s | s <- siteSlots site]
-  htmlOf (venuesPage (bcVenueNoun (aeBookingCtx env)) venues areas mfl)
-  where
-    dedupe = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
+  htmlOf (venuesPageFor draft (bcVenueNoun (aeBookingCtx env)) venues (map slotArea (siteSlots site)) mfl)
 
 handleVenueSave :: AppEnv -> ActionM ()
 handleVenueSave env = do
@@ -2349,16 +2196,16 @@ handleVenueSave env = do
   compass <- (>>= compassFromName) <$> formParamMaybe "compass"
   supplied <- formParamMaybe "reservationRecipients"
   venues <- liftIO (listVenues (aeVenues env))
-  let previous = concat [vnRecipients v | v <- venues, vnId v == vid]
-  case maybe (Right previous) parseRecipients supplied of
-    Left why -> status status400 >> handleVenues env (Just why)
-    Right _ | T.null (T.strip name) -> handleVenues env (Just "A venue needs at least a name.")
-    Right recipients -> do
-      liftIO $
-        upsertVenue
-          (aeVenues env)
-          (Venue (T.strip vid) (T.strip name) (T.strip addr) (T.strip area) (T.strip mapU) (T.strip notes) (isOn active) recipients compass)
-      handleVenues env (Just "Saved.")
+  let previous = T.intercalate "\n" [mailboxText recipient | v <- venues, vnId v == vid, recipient <- vnRecipients v]
+      input = VenueForm vid name addr area mapU notes (isOn active) (fromMaybe previous supplied) compass
+      reject code why = status code >> renderVenues env (Just input) (Just why)
+  case parseVenueForm input of
+    Left why -> reject status400 why
+    Right venue -> do
+      result <- liftIO $ tryStorage $ upsertVenue (aeVenues env) venue
+      case result of
+        Left _ -> reject status503 "The venue was not saved. Your entries are still here. Check storage before retrying."
+        Right _ -> handleVenues env (Just "Saved.")
   where
     isOn (Just "on") = True
     isOn (Just "true") = True
@@ -2367,8 +2214,10 @@ handleVenueSave env = do
 handleVenueDelete :: AppEnv -> ActionM ()
 handleVenueDelete env = do
   vid <- fromMaybe "" <$> formParamMaybe "id"
-  liftIO (deleteVenue (aeVenues env) vid)
-  handleVenues env (Just "Deleted.")
+  result <- liftIO (tryStorage (deleteVenue (aeVenues env) vid))
+  case result of
+    Left _ -> status status503 >> handleVenues env (Just "The venue was not deleted. Check storage before retrying.")
+    Right _ -> handleVenues env (Just "Deleted.")
 
 handleSaveSecrets :: AppEnv -> ActionM ()
 handleSaveSecrets env = do
@@ -2448,8 +2297,6 @@ saneW w
   | w > 4096 = 4096
   | otherwise = w
 
-readIntT :: Text -> Maybe Int
-readIntT t = case reads (T.unpack (T.strip t)) of [(n, "")] -> Just n; _ -> Nothing
 
 parseRelayout :: String -> (Double, Text, Map String Double)
 parseRelayout s = case decode s of

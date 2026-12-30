@@ -35,13 +35,8 @@ import Data.Time.Format (defaultTimeLocale, formatTime, parseTimeM)
 import Data.Time.LocalTime (LocalTime, localTimeToUTC, minutesToTimeZone)
 import Network.HTTP.Client (Manager)
 import Swwstructor.Block (markdownPlain)
-import Swwstructor.Content
-  ( SectionSpec (ScheduleClass)
-  , SiteSpec
-  , SlotSpec (..)
-  , allSectionsOf
-  , slotIdOf
-  )
+import Swwstructor.Content (SlotSpec (..), slotIdOf)
+import Swwstructor.Projection (siteMaxWeekly, siteSlots)
 import Swwstructor.Server.Booking
   ( BookingStore
   , Redemption (..)
@@ -92,16 +87,6 @@ data BookingCtx = BookingCtx
   -- ^ what this site calls a venue in student-facing copy — @\"kitchen\"@
   -- for a pastry school, @\"studio\"@, @\"hall\"@… (default @\"venue\"@)
   }
-
--- | Every slot defined by any @scheduleClass@ section of the site.
-siteSlots :: SiteSpec -> [SlotSpec]
-siteSlots site = concat [ss | ScheduleClass _ _ _ ss _ <- allSectionsOf site]
-
--- | The site's per-week session cap: the strictest (largest) cap any
--- @scheduleClass@ section declares — it models the teacher's capacity, so
--- one value governs the whole site. 0 = no cap.
-siteMaxWeekly :: SiteSpec -> Int
-siteMaxWeekly site = maximum (0 : [mw | ScheduleClass _ _ mw _ _ <- allSectionsOf site])
 
 -- ---------------------------------------------------------------------------
 -- The staff calendar event

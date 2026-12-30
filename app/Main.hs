@@ -15,7 +15,7 @@
 --                           (default @sites/nyt@)
 --   * @SWW_DATA_DIR@      — writable dir for @secrets.enc@ (default = site dir)
 --   * @BASE_URL@          — public base url (default @http://localhost:PORT@)
---   * @SWW_STAGE@         — @prod@ | @test@ (label only; default test)
+--   * @SWW_STAGE@         — @prod@ | @test@ | @showcase@ (isolated local examples)
 --   * @SWW_MASTER_KEY@    — 64 hex chars (32 bytes) for the secret store; if
 --                           unset, an ephemeral key is generated (dev only)
 --   * @SWW_ADMIN_PASSWORD@— admin login password; if unset, a random one is
@@ -50,15 +50,20 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import Network.HTTP.Client (newManager)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Posix.Process (getProcessID)
+import qualified Network.Socket as Socket
 import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO (BufferMode (LineBuffering), hSetBuffering, stderr, stdout)
-import Web.Scotty (scotty)
+import Data.String (fromString)
+import qualified Network.Wai.Handler.Warp as Warp
+import Web.Scotty (Options (settings), defaultOptions, scottyApp, scottyOpts)
 
 import Swwstructor.Content (siteTitle)
-import Swwstructor.Server.App (AppEnv (..), Stage (Prod, Test), swwApp)
+import Swwstructor.Plugins.StripeCatalog (parseCatalogJSON, ciPriceId)
+import Swwstructor.Server.App (AppEnv (..), Stage (Prod, Test, Showcase), swwAppWith)
 import Swwstructor.Server.Booking (newBookingStoreWithVenues)
 import Swwstructor.Server.PaymentCodes (newPaymentCodeStore)
 import Swwstructor.Server.Google (googleCredsOf, googleMailCredsOf)
@@ -93,7 +98,7 @@ import Swwstructor.Server.SecretStore
   , saveBundle
   )
 import Swwstructor.Server.Catalog (newCatalogCache, fetchCatalog)
-import Swwstructor.Site (Analytics (..), Insights (..), Tracker (..))
+import Swwstructor.Site (Analytics (..), Insights (..), Tracker (..), defaultPublication, Publication (..))
 import Swwstructor.Server.InsightsStore (newInsightsStore)
 import Swwstructor.Server.Store (newSiteStore, readSite)
 
@@ -108,16 +113,19 @@ main = do
   -- Data dir defaults to a dedicated writable dir, NOT the site dir (which may be
   -- a read-only, world-readable Nix store path). The NixOS unit always sets this
   -- to /var/lib/swwstructor/<name> with umask 077.
-  dataDir <- fromMaybe ".swwstructor-data" <$> lookupEnv "SWW_DATA_DIR"
+  stateDir <- fromMaybe ".swwstructor-data" <$> lookupEnv "SWW_DATA_DIR"
   baseUrl <- readBaseUrl port
-  stage <- readStage
-  analytics <- readAnalytics baseUrl
-  insights <- readInsights
+  stage <- readStage siteDir
+  let showcase = case stage of Showcase{} -> True; _ -> False
+      dataDir = if showcase then stateDir </> "showcase" else stateDir
+  analytics <- if showcase then pure Nothing else readAnalytics baseUrl
+  insights <- if showcase then pure NoInsights else readInsights
   let secretFile = dataDir </> "secrets.enc"
   createDirectoryIfMissing True dataDir
 
   -- The master key for the encrypted secret store.
-  mkHex <- lookupEnv "SWW_MASTER_KEY"
+  mkHex <- setting "SWW_MASTER_KEY"
+  when (showcase && mkHex == Nothing) (fail "A showcase must have an isolated storage key.")
   masterKey <- case mkHex of
     Just h -> case parseMasterKeyHex (T.pack h) of
       Right k -> pure k
@@ -130,9 +138,10 @@ main = do
 
   -- The admin password.
   adminPw <- do
-    mp <- lookupEnv "SWW_ADMIN_PASSWORD"
+    mp <- setting "SWW_ADMIN_PASSWORD"
     case mp of
       Just p | not (null p) -> pure (T.pack p)
+      _ | showcase -> fail "A showcase must have its own administrator password."
       _ -> do
         p <- genAdminPassword
         putStrLn ("[swwstructor] dev admin password: " <> T.unpack p <> "  (set SWW_ADMIN_PASSWORD to control this)")
@@ -142,8 +151,13 @@ main = do
   -- `just run`) and the store has none yet, seed the encrypted store with them —
   -- so a fresh clone with correct rageveil credentials works without manual
   -- entry. Never clobbers keys already set via the admin WebUI.
-  seedStripeFromEnv secretFile masterKey
-  seedGoogleFromEnv secretFile masterKey
+  if showcase
+    then do
+      found <- doesFileExist secretFile
+      when found (fail "A showcase must not have integration credentials.")
+    else do
+      seedStripeFromEnv secretFile masterKey
+      seedGoogleFromEnv secretFile masterKey
 
   -- Open the runtime content store: a writable site.json in the data dir,
   -- seeded once from the deployed template (SWW_SITE_DIR). Admin edits mutate
@@ -195,7 +209,7 @@ main = do
         BookingCtx
           { bcManager = mgr
           , bcStore = bookings
-          , bcCalendarEnabled = calendarEnabled
+          , bcCalendarEnabled = not showcase && calendarEnabled
           , bcCreds = googleCredsOf <$> loadBundle secretFile masterKey
           , bcMailCreds = googleMailCredsOf <$> loadBundle secretFile masterKey
           , bcStaff = staff
@@ -246,12 +260,52 @@ main = do
 
   -- The reminder loop: retries unfinished booking side effects and sends the
   -- week-before / day-of nags. In-process, minute tick, ledger-idempotent.
-  startReminderLoop bookingCtx
-  startCheckoutReconciler (DirectBooking bookings directStripe (T.pack baseUrl) (T.pack bookingName))
+  when (not showcase) $ do
+    startReminderLoop bookingCtx
+    startCheckoutReconciler (DirectBooking bookings directStripe (T.pack baseUrl) (T.pack bookingName))
 
   when (T.null adminPw) (putStrLn "[swwstructor] note: admin is unconfigured (no password).")
-  putStrLn ("[swwstructor] serving \"" <> T.unpack (siteTitle site0) <> "\" (editable) from " <> contentFile <> " on port " <> show port <> " (" <> show stage <> ")")
-  scotty port (swwApp env)
+  socketMode <- lookupEnv "SWW_SYSTEMD_SOCKET"
+  let addressLabel = case socketMode of Just "1" -> " on the service socket"; _ -> " on port " <> show port
+  putStrLn ("[swwstructor] serving \"" <> T.unpack (siteTitle site0) <> "\" (editable) from " <> contentFile <> addressLabel <> " (" <> show stage <> ")")
+  styled <- doesFileExist (siteDir </> "site.css")
+  let publication = if styled then defaultPublication {publicationStyle = Just "/assets/site.css"} else defaultPublication
+  bind <- lookupEnv "SWW_BIND"
+  let listener = Warp.setPort port (settings defaultOptions)
+      opts = defaultOptions {settings = maybe listener (\address -> Warp.setHost (fromString address) listener) bind}
+  case socketMode of
+    Nothing -> scottyOpts opts (swwAppWith publication env)
+    Just "1" -> do
+      pid <- getProcessID
+      owner <- lookupEnv "LISTEN_PID"
+      count <- lookupEnv "LISTEN_FDS"
+      when (owner /= Just (show pid) || count /= Just "1")
+        (fail "Expected one service manager socket for this process.")
+      -- systemd passes a blocking descriptor by default. Blocking accept
+      -- would freeze the RTS on a single capability, including the first
+      -- request waiting for a response.
+      Socket.setNonBlockIfNeeded 3
+      Socket.setCloseOnExecIfNeeded 3
+      sock <- Socket.mkSocket 3
+      address <- Socket.getSocketName sock
+      kind <- Socket.getSocketType sock
+      case (address, kind) of
+        (Socket.SockAddrUnix{}, Socket.Stream) -> scottyApp (swwAppWith publication env) >>= Warp.runSettingsSocket listener sock
+        _ -> fail "Expected an AF_UNIX stream socket."
+    _ -> fail "SWW_SYSTEMD_SOCKET must be 1 or unset."
+
+-- Read credential files at runtime. Explicit file settings fail closed on
+-- missing or empty credentials instead of selecting a development fallback.
+setting :: String -> IO (Maybe String)
+setting name = do
+  file <- lookupEnv (name <> "_FILE")
+  case file of
+    Nothing -> lookupEnv name
+    Just path -> do
+      value <- T.dropWhileEnd (\c -> c == '\n' || c == '\r') <$> TIO.readFile path
+      when (T.null value || T.any (\c -> c == '\n' || c == '\r') value)
+        (fail (name <> "_FILE must contain one non-empty line."))
+      pure (Just (T.unpack value))
 
 -- ---------------------------------------------------------------------------
 -- Environment parsing
@@ -367,13 +421,23 @@ readTracker path = do
           pure Nothing
       | otherwise -> pure (Just (T.strip js))
 
-readStage :: IO Stage
-readStage = do
+readStage :: FilePath -> IO Stage
+readStage siteDir = do
   ms <- lookupEnv "SWW_STAGE"
-  pure $ case fmap (map toLowerAscii) ms of
-    Just "prod" -> Prod
-    Just "production" -> Prod
-    _ -> Test
+  case fmap (map toLowerAscii) ms of
+    Just "prod" -> pure Prod
+    Just "production" -> pure Prod
+    Just "showcase" -> do
+      name <- T.strip . T.pack . fromMaybe "Private" <$> lookupEnv "SWW_PREVIEW_NAME"
+      when (T.null name || T.length name > 24 || T.any (< ' ') name)
+        (fail "SWW_PREVIEW_NAME must be a short, single-line preview label.")
+      example <- TIO.readFile (siteDir </> "preview-catalogue.json")
+      case parseCatalogJSON (T.unpack example) of
+        Right products | not (null products), all (T.isPrefixOf "price_preview_" . ciPriceId) products -> pure (Showcase name products)
+        _ -> fail "Expected a non-empty preview catalogue with price_preview_ identifiers."
+    Nothing -> pure Test
+    Just "test" -> pure Test
+    _ -> fail "SWW_STAGE must be test, prod, production or showcase."
   where
     toLowerAscii c
       | c >= 'A' && c <= 'Z' = toEnum (fromEnum c + 32)

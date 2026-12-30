@@ -15,6 +15,7 @@ import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeI
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Time.Calendar (addDays)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Network.HTTP.Client (defaultManagerSettings, newManager)
 import Network.HTTP.Types (hContentType, hLocation, methodGet, methodPost, statusCode)
@@ -22,10 +23,12 @@ import Network.Wai (defaultRequest, requestHeaders, requestMethod)
 import Network.Wai.Test (SRequest (..), runSession, setPath, simpleBody, simpleHeaders, simpleStatus, srequest)
 import StickyWM (JSON (..), decode, encode, (.:?))
 import Swwstructor.Checkout (CheckoutError (..), Url (..))
-import Swwstructor.Content (AreaFilter (..), Availability (..), PageSpec (..), SectionSpec (..), SiteSpec (..), SlotSpec (..), scheduleClass, slotIdOf)
+import Swwstructor.Content (AreaFilter (..), Availability (..), PageSpec (..), Partial (..), SectionSpec (..), SiteSpec (..), SlotSpec (..), scheduleClass, slotIdOf)
 import Swwstructor.Block (Compass (..))
 import Swwstructor.Money (Currency (GBP), cents, price)
 import Swwstructor.Plugins.StripeCatalog (CatalogItem (..), parsePriceCatalogJSON)
+import Swwstructor.Projection (catalogListing)
+import Swwstructor.Server.Admin.Overview (unpricedClasses, weeklyTicketSales)
 import Swwstructor.Server.App (AppEnv (..), Stage (Test), swwApp)
 import Swwstructor.Server.Booking
 import Swwstructor.Server.Catalog (primedCatalogCache)
@@ -71,6 +74,22 @@ exercise dir = do
         ] []
       webhookSecret = "fixture-webhook-secret"
       secretPath = dir </> "secrets.enc"
+  let future s = slotDate s >= slotDate first
+      onePlace = catalogListing (const (Just 1)) single
+      twoPlaces = catalogListing (const (Just 2)) double
+      inactivePrices = [catalogListing (const (Just 1)) paused, catalogListing (const Nothing) single]
+      priceGaps = unpricedClasses siteData future
+      giftsOnly = siteData {sitePages = [PageSpec "/gifts" "Gifts" [scheduleClass Nothing Nothing 0 slots]]}
+      dated = UpcomingClasses Nothing Nothing prices [] []
+      capped = siteData {sitePages = [PageSpec "/classes" "Classes" [dated, scheduleClass Nothing Nothing 1 slots]]}
+  check "the price warning follows offer size, availability and occupied places"
+    (null (priceGaps [onePlace] slots) && priceGaps [twoPlaces] slots == [lastPlace]
+     && priceGaps inactivePrices (slots <> slots) == [first, lastPlace, later]
+     && null (priceGaps [] [first {slotTaken = slotCap first}, past]))
+  check "gift redemption, unused offers and dates suppressed by a weekly limit do not need prices"
+    (null (unpricedClasses giftsOnly future [] slots)
+     && null (unpricedClasses giftsOnly {sitePartials = [Partial "draft" [dated]]} future [] slots)
+     && null (unpricedClasses capped ((> slotDate first) . slotDate) [] [first {slotTaken = 1}, lastPlace]))
   either (fail . T.unpack) pure =<< saveSiteFile (dir </> "site.json") siteData
   site <- either fail pure =<< newSiteStore (dir </> "site.json") dir
   master <- genMasterKey
@@ -313,6 +332,14 @@ exercise dir = do
   replay <- signed (payment ordinaryCode "pi_single" 8000)
   check "payment webhook automatically redeems once without a browser return" (status paid == 200 && status replay == 200)
   tickets <- listTickets bookings
+  paidSnapshot <- bookingSnapshot bookings slots
+  check "weekly ticket sales include the issue day and six more UTC days, without counting replays" (case tickets of
+    [ticket] ->
+      let issued = read (T.unpack (T.take 10 (tkCreatedAt ticket)))
+          salesAfter n = weeklyTicketSales (addDays n issued) paidSnapshot
+          expected = M.singleton (ordinaryCode, "pi_single") (price GBP 80)
+       in salesAfter 0 == expected && salesAfter 6 == expected && M.null (salesAfter 7) && M.null (salesAfter (-1))
+    _ -> False)
   soldEdit <- manage "move" first "2031-03-01"
   check "a paid class cannot be moved as an empty date" (status soldEdit == 409)
   check "paid webhook produced one ordinary redeemed ticket" (case tickets of
@@ -464,6 +491,21 @@ exercise dir = do
         , ("metadata", JObj [("sww_code", JStr (T.unpack code)), ("sww_flow", JStr "invitation")])])
   badAdmin <- adminPost "/admin/invitations" [("csrf", "wrong"), ("name", "Invalid"), ("tier", "friend"), ("scope", "general")]
   check "invitation creation needs CSRF and makes no row on failure" (status badAdmin == 403)
+  badOffer <- adminPost "/admin/invitations"
+    [("csrf", adminCsrf), ("name", "Partner <A>"), ("ticketPrice", "69.999"), ("referralFee", "5.25"),
+     ("scope", "event"), ("slot", slotIdOf later)]
+  check "a rejected invitation keeps its escaped inviter, unrounded amounts and selected class"
+    (status badOffer == 400 && all (`T.isInfixOf` textOf badOffer)
+      ["value=\"Partner &lt;A&gt;\"", "value=\"69.999\"", "value=\"5.25\"", "value=\"event\" selected",
+       "value=\"" <> slotIdOf later <> "\" selected"])
+  beforeVenue <- listVenues venues
+  badVenue <- adminPost "/admin/venues/save"
+    [("id", "ukiyo"), ("name", "Studio <A>"), ("compass", "east"), ("notes", "Edited copy"),
+     ("reservationRecipients", "invalid address")]
+  afterVenue <- listVenues venues
+  check "a rejected venue edit retains the submitted fields without changing the address book"
+    (status badVenue == 400 && beforeVenue == afterVenue && all (`T.isInfixOf` textOf badVenue)
+      ["id=\"venue-draft\"", "value=\"Studio &lt;A&gt;\"", "value=\"east\" selected", "Edited copy", "invalid address"])
   savedVenue <- adminPost "/admin/venues/save"
     [("csrf", adminCsrf), ("id", "ukiyo"), ("name", "UKIYO"), ("address", "8 Slingsby Place, London WC2E 9AB"),
      ("area", "Ukiyo, Covent Garden"), ("active", "on"), ("compass", "north-west")]

@@ -5,7 +5,7 @@
 -- Stripe effects are replaceable; the booking store owns the seat decisions.
 module Swwstructor.Server.DirectBooking
   ( DirectBooking (..), CheckoutProgress (..), resumeCheckout, applySession
-  , confirmPayment, startCheckoutReconciler
+  , confirmPayment, startCheckoutReconciler, creationNeedsReview
   ) where
 
 import Control.Concurrent (forkIO, threadDelay)
@@ -119,6 +119,12 @@ invitationRequestFor ctx hold =
         (Just (dbName ctx <> ". " <> target <> " Your ticket: " <> dbBaseUrl ctx <> "/booking/" <> code))
   in DirectRequest request code (chExpiresAt hold) target
 
+-- | The operator view must use the same cut-off as the reconciler. Crossing
+-- this threshold never releases a hold or proves a payment failed.
+creationNeedsReview :: Integer -> CheckoutHold -> Bool
+creationNeedsReview now hold =
+  chState hold == HoldCreating && now > chExpiresAt hold + 22 * 3600
+
 -- | Resume exactly the saved attempt. A failed/uncertain create retains its
 -- hold and reuses the same Stripe idempotency key and immutable request.
 -- Never reuse an idempotency key after Stripe's 24-hour retention window.
@@ -132,7 +138,7 @@ resumeCheckout ctx hold = case chState hold of
     either (pure . Left . checkoutErrorMessage) (applySession ctx hold) result
   HoldCreating -> do
     now <- floor <$> getPOSIXTime
-    if now > chExpiresAt hold + 22 * 3600
+    if creationNeedsReview now hold
       then pure (Left "Checkout creation still needs reconciliation by the school. Its places remain protected; no new payment was created.")
       else do
         result <- directCreate (dbStripe ctx) (requestFor ctx hold)

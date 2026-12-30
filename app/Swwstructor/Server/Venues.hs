@@ -25,8 +25,9 @@ module Swwstructor.Server.Venues
   , notificationHost
   ) where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
-import Control.Exception (SomeException, try)
+import Control.Concurrent.MVar (MVar, modifyMVarMasked_, newMVar, readMVar)
+import Control.Exception (IOException, throwIO, try)
+import Control.Monad (when)
 import Crypto.Random (getRandomBytes)
 import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import qualified Data.ByteString as BS
@@ -36,8 +37,8 @@ import qualified Data.Text.Encoding as TE
 import StickyWM (JSON (JArr, JBool, JObj, JStr), decode, encode, jstr, (.:), (.:?))
 import Swwstructor.Server.ReservationEmail (Mailbox, mailboxText, parseMailbox)
 import Swwstructor.Block (Compass, compassFromName, compassName)
-import System.Directory (doesFileExist, renameFile)
-import System.IO (hPutStrLn, stderr)
+import System.Directory (renameFile)
+import System.IO.Error (isDoesNotExistError)
 
 data Venue = Venue
   { vnId :: !Text
@@ -64,21 +65,17 @@ data VenueStore = VenueStore
 
 newVenueStore :: FilePath -> IO VenueStore
 newVenueStore path = do
-  exists <- doesFileExist path
-  venues <-
-    if not exists
-      then pure []
-      else do
-        r <- try (BS.readFile path) :: IO (Either SomeException BS.ByteString)
-        case r of
-          Left e -> do
-            hPutStrLn stderr ("[venues] WARNING: cannot read " <> path <> ": " <> show e)
-            pure []
-          Right bs -> case decode (T.unpack (TE.decodeUtf8 bs)) >>= venuesFromJSON of
-            Right vs -> pure vs
-            Left err -> do
-              hPutStrLn stderr ("[venues] WARNING: " <> path <> " did not parse (" <> err <> ") — starting empty.")
-              pure []
+  -- An empty address book is valid only on first use. Treating a failed
+  -- read as first use would erase the existing venues on the next edit.
+  stored <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+  venues <- case stored of
+    Left e | isDoesNotExistError e -> pure []
+           | otherwise -> throwIO e
+    Right bytes -> case TE.decodeUtf8' bytes of
+      Left _ -> fail ("Venue store is not UTF-8: " <> path <> ". Refusing to overwrite it.")
+      Right text -> case decode (T.unpack text) >>= venuesFromJSON of
+        Right vs -> pure vs
+        Left _ -> fail ("Cannot parse venue store: " <> path <> ". Refusing to overwrite it.")
   var <- newMVar venues
   pure (VenueStore var path)
 
@@ -139,24 +136,15 @@ venueLocation vs area = case venueForArea vs area of
 -- ---------------------------------------------------------------------------
 
 modifyStore :: VenueStore -> ([Venue] -> [Venue]) -> IO ()
-modifyStore store f =
-  modifyMVar (vsVar store) $ \old -> do
-    let new = f old
-    if new /= old
-      then do
-        r <- saveVenues (vsFile store) new
-        case r of
-          Right () -> pure ()
-          Left e -> hPutStrLn stderr ("[venues] WARNING: could not persist: " <> T.unpack e)
-      else pure ()
-    pure (new, ())
-
-saveVenues :: FilePath -> [Venue] -> IO (Either Text ())
-saveVenues path vs = do
-  let bytes = TE.encodeUtf8 (T.pack (encode (venuesToJSON vs)))
-      tmp = path <> ".tmp"
-  r <- try (BS.writeFile tmp bytes >> renameFile tmp path) :: IO (Either SomeException ())
-  pure (either (Left . T.pack . show) Right r)
+modifyStore store f = modifyMVarMasked_ (vsVar store) $ \old -> do
+  let new = f old
+      tmp = vsFile store <> ".tmp"
+  -- Publish the new location and notify the owner only after the atomic
+  -- write. A failed write propagates to the HTTP handler and keeps 'old'.
+  when (new /= old) $ do
+    BS.writeFile tmp (TE.encodeUtf8 (T.pack (encode (venuesToJSON new))))
+    renameFile tmp (vsFile store)
+  pure new
 
 venuesToJSON :: [Venue] -> JSON
 venuesToJSON vs =
@@ -198,8 +186,8 @@ venuesFromJSON v = do
           active = case vv .:? "active" of
             Just (JBool b) -> b
             _ -> True
-          -- An unreadable compass point is dropped, never fatal: a venue
-          -- book that fails to parse starts empty and loses every address.
+          -- Compass points are optional. Preserve the rest of a venue
+          -- even if the point was added by a newer constructor.
           compass = case vv .:? "compass" of
             Just (JStr s) -> compassFromName (T.pack s)
             _ -> Nothing

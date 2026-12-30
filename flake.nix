@@ -22,12 +22,20 @@
           engine = haskellPackages.callPackage ./nix/deps/stickywebwm.nix {
             src = stickywebwm;
           };
+          webmonad-contrib = haskellPackages.callPackage ./nix/webmonad-contrib.nix {
+            stickywebwm = engine;
+            src = lib.cleanSource ./webmonad-contrib;
+          };
           swwstructor-server = haskellPackages.callPackage ./nix/swwstructor.nix {
             stickywebwm = engine;
-            src = lib.cleanSource ./.;
+            inherit webmonad-contrib;
+            src = lib.cleanSourceWith {
+              src = lib.cleanSource ./.;
+              filter = path: _: !(builtins.elem (baseNameOf path) [ "node_modules" ".build" "dist-newstyle" ]);
+            };
           };
         in
-        { inherit swwstructor-server; };
+        { inherit webmonad-contrib swwstructor-server; };
 
       # The x86_64-linux deploy artifact, evaluable from any host.
       linuxPkgs = nixpkgs.legacyPackages.x86_64-linux;
@@ -75,7 +83,7 @@
       in
       {
         packages = {
-          swwstructor-server = swwNative.swwstructor-server;
+          inherit (swwNative) webmonad-contrib swwstructor-server;
           default = swwNative.swwstructor-server;
           # Exposed on every system so a Darwin host builds the deploy artifact
           # via a remote x86_64-linux builder: `.#swwstructor-server-x86_64-linux`.

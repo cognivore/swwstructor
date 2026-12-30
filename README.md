@@ -1,71 +1,41 @@
 # swwstructor
 
-A **single-tenant website constructor** built on the
-[`stickywebwm`](../stickywebwm) layout engine. Owners author content as data
-(sections) and a theme, enable plugins (Stripe checkout, Shopify catalogue), and
-the engine places everything *algorithmically* — the owner makes **zero layout
-decisions**. One NixOS box runs **several** of these single-tenant sites.
+Build a responsive site from typed sections, then edit its content in Studio.
+The reusable layout and publishing package is
+[webmonad-contrib](webmonad-contrib/README.md). The server here hosts it,
+manages revisions, and connects external services. One process owns each
+site's writable directory.
 
-It is the *content + template + theme + multipage + plugin* layer described in
-the engine's `CONSTRUCTOR.md`. It depends on the engine; it never reimplements
-layout, measurement, or stickiness, and it keeps the engine's type discipline:
-final tagless throughout, strong newtypes, and the engine's proofs stay green.
+## Choose an entry point
 
----
+- **Library authors** can [compose a layout](webmonad-contrib/examples/FrontPage.hs)
+  with master and stack areas, weighted columns and sticky windows. The
+  [engine](https://github.com/cognivore/stickywebwm) supplies the layout
+  algebra, breakpoint, spacing and geometry. A prepared plan can be resized
+  without rebuilding the content map.
+- **Site builders** can author a JSON or YAML site with shared blocks,
+  catalogues, workshop listings, reusable stories and calendars. The
+  browser uses a CSS Grid interpretation of the same tree. Text, fonts and
+  viewport changes reflow locally. The native rectangle API remains available
+  at `/layout`.
+- **Editors and operators** can use [Studio](admin/README.md) at `/admin`.
+  Search with ⌘ K or Ctrl K. Select content in the live preview, write
+  collaboratively, publish and restore versions, or manage classes,
+  bookings, invitations and venues.
 
-## What it does
-
-- **Content is data.** A site is a single `site.json`/`site.yaml`: a theme, a
-  nav, and pages of typed *sections* (`masthead`, `navStrip`, `ribbon`, `hero`,
-  `featureSplit`, `storyRow`, `productGrid`, `richColumns`, `gallery`, `ctaBand`,
-  `contact`, `prose`, `footer`). Adding a product or a section is a content edit,
-  never a code edit.
-- **The engine lays it out.** Each section becomes a `(layout term, content map)`
-  pair; the engine solves geometry, re-homes columns to one on a phone, and
-  drives stickiness (a pinned figure rides along inside its story). No media
-  queries, no CSS authored by the owner.
-- **Themes are values.** Palette, fonts, density and geometry live in a `Theme`;
-  its single CSS interpreter is the only place branding exists. The same engine
-  renders a black-on-white newspaper and a colourful storefront from data.
-- **Stripe via the admin WebUI.** The owner signs in at `/admin` and pastes their
-  Stripe keys (publishable / secret / webhook). Keys are **encrypted at rest**
-  with AES-256-GCM under a per-instance master key — never in logs, the Nix
-  store, git, or the JS bundle. Buy buttons drive Stripe-hosted Checkout; the
-  amount is always resolved server-side from the owner's content.
-- **The New York Times benchmark.** `test/Spec.hs` builds an NYT-style front page
-  *entirely from content data* and proves it is well-formed at desktop and phone,
-  re-homes to one column, conserves windows, pins its lead figure, and matches
-  the engine's `nytFront` archetype. 55/55 green.
-
----
-
-## Layout
+## Packages and sources
 
 ```
-src/Swwstructor/            the PURE constructor core (base+containers+text only)
-  Html.hs                   safe HTML fragments
-  Money.hs                  Cents / Currency / Price
-  Block.hs                  the content DSL (BlockSym) + HTML/Plain interpreters + JSON codec
-  Theme.hs                  Theme value + CSS interpreter + JSON codec
-  Content.hs                section/page/site schema + JSON codec ("content is data")
-  Templates.hs              SectionSpec -> Section (layout term x block map) — reproduces NYT
-  Site.hs                   the SSR pipeline + two-pass client + sticky automaton
-  Checkout.hs               Stripe form-encoding (pure) + MockCheckoutT
-  Plugins/Shopify.hs        Storefront products -> productGrid (section provider)
-  Plugins/Stripe.hs         site -> buy registry; checkout section
-  Adapter/UAL.hs            universal-art-link content -> SiteSpec (content-source adapter)
-app/                        the server (scotty): SSR host + admin WebUI + secret store
-  Main.hs                   boot from the environment
-  Swwstructor/Server/       SecretStore (AES-GCM), Stripe (live), Loader (JSON+YAML), Admin, App
-test/Spec.hs                acceptance tests incl. the NYT benchmark (hand-rolled, offline)
-ts/                         the admin live-preview client (consumes the stickywebwm TS SDK)
-automation/                 rust-script automation: provision.rs, ship.rs, site.rs (NOT shell)
-nix/                        flake packaging + the multi-instance NixOS module
-deploy/                     a NixOS EC2 host (multi-instance ready)
-sites/{nyt,hello}/          example content (a JSON site + a YAML site)
+webmonad-contrib/           Cabal library, browser interpreters, tests and benchmark
+src/Swwstructor/            compatible imports, host adapters and checkout
+app/Swwstructor/Server/     HTTP service, content store and provider integrations
+admin/                      Studio sources, bundled browser assets and browser tests
+ts/                         standalone TypeScript client for the rectangle API
+test/                       constructor and server acceptance tests
+automation/                 provisioning, deployment and new-site tools
+nix/                        package definitions and multi-instance NixOS module
+sites/{nyt,hello}/          sample JSON and YAML sites
 ```
-
----
 
 ## Download and run
 
@@ -98,43 +68,42 @@ printed — only which variables were found.
 Pick a different site or port with env: `SWW_SITE_DIR=sites/hello PORT=8080 nix
 run .#run` (bundled sites: `nyt`, `hello`). `just run` is the same thing.
 
-## Dev
+## Development and verification
 
 ```sh
-nix develop                       # ghc, cabal, node/tsc, rust-script, age, just, aws
-just test                         # acceptance tests incl. the NYT benchmark (offline)
-just ts-check                     # tsc --noEmit + node --test
-nix build .#swwstructor-server    # the server package (runs the test-suite inside)
+nix develop
+just test
+node webmonad-contrib/test/sticky.mjs
+nix build .#swwstructor-server
+cd admin
+npm ci
+SWW_SERVER="$PWD/../result/bin/swwstructor-server" npm test
 ```
 
----
+The browser tests start temporary local servers and use Chromium from
+`PATH` or `CHROMIUM`. To change Studio, rebuild its checked-in JS and notices
+before building the server. See the [Studio guide](admin/README.md) for
+the editing protocol, deployment options and an isolated rehearsal.
 
-## Media library (uploads: multi-file + auto-compression)
+## Photos
 
-`/admin/media` is the owner's photo library. Drop any number of photos onto the
-page (or pick several at once): each is **compressed in the browser** before it
-travels (canvas re-encode capped at 2000px, JPEG q0.82; PNGs only ever shrink,
-so transparency survives; GIF/SVG pass through), then stored under
-`<data dir>/uploads/` as `<slug>-<sha256-prefix>.<ext>` — content-addressed, so
-re-uploading the same photo is idempotent and `/media/*` is served with
-immutable caching. The server sniffs magic bytes (images only, 15 MB cap) and
-never trusts the client's file name or MIME. "Copy URL" on any photo gives the
-`/media/…` URL to paste into a section's "Image URL" field. Uploads are state,
-not content template: they live next to `site.json` and survive redeploys.
+Upload images at `/admin/media` or choose an existing photo in the editor.
+Optional browser compression fits supported images inside 2000 pixels,
+using WebP for transparency-capable formats. The server checks each image,
+limits it to 15 MiB, and stores it under `uploads/` by name and content hash.
+HEIC conversion needs ImageMagick with HEIC support on the service path.
+Back up uploads with the rest of the writable site.
 
-## Stripe (admin WebUI + secrets)
+## Products and checkout
 
-**How products flow (the part owners never guess right):** products live in the
-*site content* — a `productGrid` section edited at `/admin` — not in the Stripe
-dashboard. You never create Products or Prices in Stripe. At purchase time the
-site mirrors the product to Stripe: the buy button `POST`s its stable buy id,
-the server resolves name + price from the owner's content and creates a hosted
-Checkout Session with inline `price_data`. Content is the single source of
-truth; Stripe is the payment rail. The `/admin/stripe` tab shows every product
-currently wired to checkout (with the page/partial it is defined in) and
-whether checkout is ready.
+Use a `productGrid` for products priced in the site's own content. A
+`stripeCatalog` uses the provider's active one-time prices. The same feed
+can supply `upcomingClasses` through an explicit list of price identifiers.
+The server checks the current ticket and available capacity again at
+checkout. The catalogue, location labels and remaining places in rendered
+pages are projections. Editing a page saves its definitions only.
 
-The owner never edits a config file for keys. They sign in at `/admin` and paste:
+On a connected site, sign in at `/admin` and open **Shop & Stripe** to set
 
 - **Publishable key** (`pk_…`, browser-safe),
 - **Secret key** (`sk_…`, backend only — drives `POST /v1/checkout/sessions`),
@@ -191,20 +160,6 @@ just ship                                    # subsequent updates (switch)
 port, content dir and age-decrypted secrets, fronted by Caddy + ACME. The box
 never compiles (`nix.settings.max-jobs = 0`); closures are built on a builder and
 `nix copy`'d over. See `automation/README.md` for the full runbook.
-
----
-
-## Verification matrix
-
-| Check | Command | Expect |
-|---|---|---|
-| Constructor tests (incl. NYT benchmark) | `just test` | `55/55 PASS` |
-| Server builds (tests run inside) | `nix build .#swwstructor-server` | builds green |
-| SSR | run server, `curl /health` then `curl /` | `ok`; positioned boxes |
-| Responsive re-home | `curl '/layout?w=390&path=/'` vs `?w=1280` | all `left:0px` vs multiple columns |
-| TS types + unit | `just ts-check` | 0 errors; tests pass |
-| Secret hygiene | grep store/bundle/logs for `sk_`, admin tokens | no matches |
-| Engine proofs unchanged | (in ../stickywebwm) `cabal test`; `StickyProof.hs` | `94/94`; `11/11` |
 
 ---
 

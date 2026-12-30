@@ -2,15 +2,20 @@
 
 module Main (main) where
 
+import Control.Exception (IOException, bracket_, try)
 import Control.Monad (unless)
+import Data.ByteString qualified as BS
+import Data.Either (isLeft)
 import Data.Text qualified as T
 import Data.Time.Clock (UTCTime)
 import Network.HTTP.Client (defaultManagerSettings, newManager)
 import Swwstructor.Content (SlotSpec (..))
 import Swwstructor.Server.Booking (Cancellation (Attending), Ticket (..), newBookingStore)
 import Swwstructor.Server.Notify (BookingCtx (..), CalendarTicket (..), CalendarStatus (..), bookingIcs)
-import Swwstructor.Server.Venues (Venue (..), notificationHost, venueLocation)
-import System.Directory (getTemporaryDirectory, removeFile)
+import Swwstructor.Server.Venues
+  ( Venue (..), deleteVenue, listVenues, newVenueStore, notificationHost
+  , upsertVenue, venueLocation )
+import System.Directory (createDirectory, getTemporaryDirectory, removeDirectory, removeFile)
 import System.IO (hClose, openTempFile)
 
 main :: IO ()
@@ -45,4 +50,24 @@ main = do
   check "inactive and ambiguous locations cannot select a mail recipient"
     (notificationHost [venue {vnActive = False}] location == Nothing &&
      notificationHost [venue, venue {vnId = "other"}] location == Nothing)
+  let venuePath = path <> ".venues"
+      tempPath = venuePath <> ".tmp"
+      rejects action = isLeft <$> (try action :: IO (Either IOException ()))
+  book <- newVenueStore venuePath
+  upsertVenue book venue
+  -- A directory in the temporary file's place fails even as a privileged user.
+  bracket_ (createDirectory tempPath) (removeDirectory tempPath) $ do
+    failedSave <- rejects (upsertVenue book venue {vnArea = "New area"})
+    failedDelete <- rejects (deleteVenue book (vnId venue))
+    current <- listVenues book
+    afterRestart <- listVenues =<< newVenueStore venuePath
+    check "failed writes publish no change and report failure"
+      (failedSave && failedDelete && current == [venue] && afterRestart == [venue])
+  let checkCorrupt bytes = do
+        BS.writeFile venuePath bytes
+        rejected <- rejects (newVenueStore venuePath >> pure ())
+        retained <- BS.readFile venuePath
+        check "an unreadable address book is never replaced" (rejected && retained == bytes)
+  mapM_ checkCorrupt ["{", BS.pack [255], "{\"venues\":[{}]}"]
+  removeFile venuePath
   putStrLn "Booking location checks passed."

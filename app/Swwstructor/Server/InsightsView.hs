@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- AI-assisted update (visitor insights), model GPT-6, reasoning effort unavailable.
 -- | The admin's Insights page: how people find their way to a booking, where
 -- their attention goes on each page, what they press, what confuses them and
 -- where they leave. It renders the pure 'Report' from
@@ -30,9 +31,11 @@ import StickyWM (Ctx (Ctx), Rect (..), Viewport (..), build, solveWith, totalHei
 import Swwstructor.Block (AreaFilter (..))
 import Swwstructor.Content (PageSpec (..), SectionSpec (..), SiteSpec (..), redeemPage)
 import Swwstructor.Edit (sectionLabelOf)
-import Swwstructor.Html (Html, el, elAttr, esc, htmlConcat, rawHtml)
-import Swwstructor.Server.Admin (adminDoc, sectionSummary, topbar)
-import Swwstructor.Server.Booking (CheckoutHold, HoldState (HoldConfirmed), Redemption (..), Ticket (..), chCreatedAt, chInvitation, chState)
+import Swwstructor.Html (Html, el, elAttr, esc, htmlConcat)
+import Swwstructor.Server.Admin (adminDoc, sectionSummary)
+import Swwstructor.Server.Admin.Operations (metric)
+import Swwstructor.Server.Revisions (pageUrl)
+import Swwstructor.Server.Booking (CheckoutHold, CheckoutPurpose (TestGift), checkoutPurpose, HoldState (HoldConfirmed), Redemption (..), Ticket (..), chCreatedAt, chInvitation, chState)
 import Swwstructor.Server.Insights
 import Swwstructor.Site (pageContentWidth)
 import Swwstructor.Templates (Section (secLayout), resolvePage, resolvedSection)
@@ -58,7 +61,8 @@ rangeFromParam :: Maybe Text -> Range
 rangeFromParam p = fromMaybe Month (p >>= \t -> lookup t [(T.pack (show (rangeDays r)), r) | r <- [minBound .. maxBound]])
 
 -- | What the booking store saw in the same days: website checkouts (started
--- and paid), invitation-link checkouts, and places reserved with a code.
+-- and paid), invitation-link checkouts, and reservations by ticket.
+-- A private gift checkout test must not count as a customer sale.
 data BookingFacts = BookingFacts
   { bfStarted :: !Int
   , bfPaid :: !Int
@@ -77,7 +81,7 @@ bookingFacts from to holds tickets =
     , bfReserved = length [() | t <- tickets, Just r <- [tkRedemption t], inRange (redCreatedAt r)]
     }
   where
-    (invited, site) = partition (isJust . chInvitation) (filter (inRange . chCreatedAt) holds)
+    (invited, site) = partition (isJust . chInvitation) (filter (\h -> inRange (chCreatedAt h) && checkoutPurpose h /= TestGift) holds)
     paid h = case chState h of
       HoldConfirmed _ -> True
       _ -> False
@@ -98,54 +102,50 @@ data InsightsState
 insightsPage :: Theme -> SiteSpec -> Range -> Day -> Day -> BookingFacts -> InsightsState -> Html
 insightsPage th site range from to facts state =
   adminDoc "Insights" $
-    topbar
-      <> elAttr
+    elAttr
         "div"
-        [("class", "wrap ins")]
+        [("class", "wrap ops ins")]
         ( htmlConcat
-            [ elAttr "style" [] (rawHtml insightsCss)
-            , header
-            , promise
+            [ header
             , case state of
-                InsightsOff -> offCard
-                InsightsUnreadable e -> card "" (el "h2" (esc "The insight files could not be read") <> para ("Nothing was changed. The server said: " <> e))
+                InsightsOff -> bookingCounts <> offCard
+                InsightsUnreadable e -> bookingCounts <> card "" (el "h2" (esc "The insight files could not be read") <> para ("The server reported " <> e))
                 InsightsReady r refusals -> dashboard th site facts r refusals
-            , rawHtml insightsJs
             ]
         )
   where
     header =
-      elAttr "div" [("class", "ins-head")] $
+      elAttr "div" [("class", "page-head ins-head")] $
         htmlConcat
           [ elAttr "div" [] $
               el "h1" (esc "Visitor insights")
-                <> elAttr "p" [("class", "ins-sub")] (esc (fmtDay from <> " \x2013 " <> fmtDay to <> " \x00b7 counts of visits and clicks, never of people"))
+                <> elAttr "p" [("class", "ins-sub")] (esc (fmtDay from <> " – " <> fmtDay to <> " · Each page view counts as a visit"))
           , elAttr "nav" [("class", "ins-range"), ("aria-label", "Date range")] $
               htmlConcat
                 [ elAttr "a" ([("href", "/admin/insights?days=" <> T.pack (show (rangeDays r)))] <> [("class", "on") | r == range] <> [("aria-current", "page") | r == range]) (esc (rangeLabel r))
                 | r <- [minBound .. maxBound]
                 ]
           ]
-    promise =
-      elAttr "div" [("class", "ins-promise")] $
-        htmlConcat
-          (map (elAttr "span" [] . esc) ["No visitor IDs", "No cookies", "Nothing typed is read", "Day-level dates only", "Codes stripped from links", "Off for Do Not Track"])
+    bookingCounts =
+      elAttr "div" [("class", "ops-metrics")] $
+         metric "Paid website checkouts" (fmtInt (bfPaid facts)) ("of " <> fmtInt (bfStarted facts) <> " started")
+         <> metric "Paid invitation checkouts" (fmtInt (bfInvitedPaid facts)) ("of " <> fmtInt (bfInvitedStarted facts) <> " started")
+         <> metric "Reservations" (fmtInt (bfReserved facts)) "By ticket"
     offCard =
       card "" $
         el "h2" (esc "Insights are switched off for this site")
-          <> para "Nothing is being recorded. Insights are a deployment setting: set insights = true on this site in the server configuration (SWW_INSIGHTS=on) and redeploy. Pages then carry a small recorder and this page fills up as people visit."
+          <> para "The booking system still records purchases and reservations. To include visits and clicks here, enable insights for this site in the server configuration (SWW_INSIGHTS=on) and redeploy."
 
 dashboard :: Theme -> SiteSpec -> BookingFacts -> Report -> Map Text Int -> Html
 dashboard th site facts r refusals =
   htmlConcat
-    [ findingsCard
-    , kpis
+    [ kpis
+    , findingsCard
     , grid2 funnelCard dailyCard
-    , if null pages then mempty else el "h2" (esc "Where attention goes, page by page") <> htmlConcat (map pageCard pages)
+    , if null pages then mempty else el "h2" (esc "Attention by page") <> htmlConcat (map pageCard pages)
     , otherPagesCard
-    , grid2 flowsCard pressesCard
-    , grid2 confusedCard frustratedCard
-    , grid2 leavingCard devicesCard
+    , if views == 0 && M.null (rpClicks r) then mempty else
+        grid2 flowsCard pressesCard <> grid2 confusedCard frustratedCard <> grid2 leavingCard devicesCard
     , howCard
     ]
   where
@@ -161,20 +161,20 @@ dashboard th site facts r refusals =
     findingsCard
       | null findings = mempty
       | otherwise =
-          elAttr "section" [("class", "ins-find")] $
+          elAttr "section" [("class", "card ins-find")] $
             el "h2" (esc "What stands out")
               <> elAttr "ul" [] (htmlConcat [elAttr "li" [] (elAttr "span" [("class", "ins-find-ico"), ("aria-hidden", "true")] (esc ico) <> esc txt) | (ico, txt) <- take 4 findings])
     findings =
       mapMaybe
         id
         [ biggestDrop >>= \(a, b, va, vb) ->
-            Just ("\x2198", "The biggest drop on the way to a booking is from \x201c" <> a <> "\x201d (" <> fmtInt va <> ") to \x201c" <> b <> "\x201d (" <> fmtInt vb <> ").")
+            Just ("\x2198", "The largest drop was from \x201c" <> a <> "\x201d (" <> fmtInt va <> ") to \x201c" <> b <> "\x201d (" <> fmtInt vb <> ").")
         , listToMaybe confused >>= \((rt, w), n) ->
-            Just ("?", plural n "click" "clicks" <> " on " <> windowLabel site rt w <> " (" <> routeLabel site rt <> ") did nothing \x2014 people may expect it to be a link or a button.")
+            Just ("?", plural n "click" "clicks" <> " on " <> windowLabel site rt w <> " (" <> routeLabel site rt <> ") had no effect. Check whether this should be a link or button.")
         , listToMaybe frustrated >>= \(k, n) ->
-            Just ("!", plural n "burst" "bursts" <> " of rapid repeated clicks on " <> targetLabel site k <> " (" <> routeLabel site (ckRoute k) <> ") \x2014 something there feels slow or broken.")
+            Just ("!", plural n "burst" "bursts" <> " of rapid repeated clicks on " <> targetLabel site k <> " (" <> routeLabel site (ckRoute k) <> "). Check that this responds promptly.")
         , listToMaybe leaving >>= \(rt, ps) ->
-            Just ("\x2192", routeLabel site rt <> " is where most visits end (" <> fmtInt (psLeftSite ps) <> ")" <> maybe "." (\w -> "; the part on screen at the end is usually " <> windowLabel site rt w <> ".") (topLast ps))
+            Just ("\x2192", routeLabel site rt <> " is where most visits end (" <> fmtInt (psLeftSite ps) <> ")" <> maybe "." (\w -> ". The last section in view was usually " <> windowLabel site rt w <> ".") (topLast ps))
         , case M.lookup UnknownRoute (rpPages r) of
             Just ps | psViews ps > 0 -> Just ("\x2716", plural (psViews ps) "visit" "visits" <> " landed on a page that does not exist \x2014 check old links and QR codes.")
             _ -> Nothing
@@ -182,18 +182,11 @@ dashboard th site facts r refusals =
 
     -- Headline numbers ------------------------------------------------------
     kpis =
-      elAttr "div" [("class", "ins-kpis")] . htmlConcat $
-          [ kpi "Visits" (fmtInt views) ("page views, " <> fmtInt (length (filter ((> 0) . snd) (rpDays r))) <> " active days") (sparkline (map snd (rpDays r)))
-          , kpi "Attention per visit" (if views == 0 then "\x2013" else fmtMs (rpActiveMs r `div` fromIntegral views)) "active time with the page on screen" mempty
-          , kpi "Reached the classes or shop" (pct (rpSawBooking r) views) (fmtInt (rpSawBooking r) <> " visits spent a second on them") mempty
-          , kpi "Paid checkouts" (fmtInt (bfPaid facts)) ("of " <> fmtInt (bfStarted facts) <> " started on the website" <> (if bfStarted facts > 0 then " (" <> pct (bfPaid facts) (bfStarted facts) <> ")" else "")) mempty
-          ]
-    kpi label value sub extra =
-      elAttr "div" [("class", "ins-kpi")] $
-        elAttr "div" [("class", "l")] (esc label)
-          <> elAttr "div" [("class", "v")] (esc value)
-          <> elAttr "div" [("class", "s")] (esc sub)
-          <> extra
+      elAttr "div" [("class", "ops-metrics")] $
+          metric "Visits" (fmtInt views) (plural (length (filter ((> 0) . snd) (rpDays r))) "active day" "active days")
+          <> metric "Attention per visit" (if views == 0 then "–" else fmtMs (rpActiveMs r `div` fromIntegral views)) "Active time on screen"
+          <> metric "Reached booking" (pct (rpSawBooking r) views) (fmtInt (rpSawBooking r) <> " visits reached classes or shop")
+          <> metric "Paid checkouts" (fmtInt (bfPaid facts)) ("of " <> fmtInt (bfStarted facts) <> " started on the website" <> (if bfStarted facts > 0 then " (" <> pct (bfPaid facts) (bfStarted facts) <> ")" else ""))
 
     -- Funnel ----------------------------------------------------------------
     webSteps =
@@ -204,23 +197,26 @@ dashboard th site facts r refusals =
       ]
     shopSteps = [("Started a checkout", bfStarted facts), ("Paid", bfPaid facts)]
     allSteps = webSteps <> shopSteps
+    -- Visits and checkouts are separate aggregates. There is no cross-
+    -- system visitor identity to calculate a conversion between them.
+    pairs steps = zip steps (drop 1 steps)
     biggestDrop =
       listToMaybe
         ( sortOn
             (\(_, _, a, b) -> fromIntegral b / fromIntegral a :: Double)
-            [(a, b, va, vb) | ((a, va), (b, vb)) <- zip allSteps (drop 1 allSteps), va > 0, vb < va]
+            [(a, b, va, vb) | ((a, va), (b, vb)) <- pairs webSteps <> pairs shopSteps, va > 0, vb < va]
         )
     funnelCard =
       card "ins-funnel" $
         el "h2" (esc "The way to a booking")
           <> group "On the website \x00b7 per visit" webSteps Nothing
-          <> group "In the booking system \x00b7 per checkout" shopSteps (Just (snd (last webSteps)))
+          <> group "In the booking system \x00b7 per checkout" shopSteps Nothing
           <> elAttr
             "p"
             [("class", "ins-note")]
             ( esc
-                ( fmtInt (bfReserved facts) <> " places were reserved with a ticket code. Invitation links: "
-                    <> fmtInt (bfInvitedStarted facts) <> " checkouts started, " <> fmtInt (bfInvitedPaid facts) <> " paid (invitation pages carry no recorder)."
+                ( plural (bfReserved facts) "ticket reservation" "ticket reservations" <> ". Invitation links generated "
+                    <> plural (bfInvitedStarted facts) "checkout" "checkouts" <> " with " <> fmtInt (bfInvitedPaid facts) <> " paid."
                 )
             )
     funnelMax = max 1 (maximum (map snd allSteps))
@@ -231,7 +227,7 @@ dashboard th site facts r refusals =
     step (label, v) prev =
       let isDrop = maybe False (\(_, b, _, _) -> b == label) biggestDrop
           conv = case prev of
-            Just p | p > 0 -> pct v p <> " of the step before"
+            Just p | p > 0 -> pct v p <> " of previous"
             _ -> ""
        in elAttr "div" ([("class", "ins-fstep" <> if isDrop then " ins-fstep-drop" else ""), ("data-tip", label <> "\n" <> fmtInt v <> (if T.null conv then "" else "\n" <> conv))]) $
             elAttr "div" [("class", "ins-fl")] (esc label <> (if isDrop then elAttr "span" [("class", "ins-fdrop")] (elAttr "span" [("aria-hidden", "true")] (esc "\x25bc ") <> esc "biggest drop") else mempty))
@@ -242,12 +238,16 @@ dashboard th site facts r refusals =
     dailyCard =
       card "" $
         el "h2" (esc "Visits per day")
-          <> dailyBars (rpDays r)
+          <> if views == 0 then para "No page views recorded in this period. Try a longer date range."
+            else dailyBars (rpDays r) <>
+              el "details" (elAttr "summary" [("data-command", "See daily visit counts")] (esc "Daily counts")
+                <> table ["Date", "Visits"] [[esc (fmtDay day), num total] | (day,total) <- reverse (rpDays r)])
 
     -- One card per page -----------------------------------------------------
     pageCard (p, pg, ps) =
       card "ins-page" $
-        elAttr "div" [("class", "ins-page-head")] (el "h3" (esc (pageTitle pg <> "  \x00b7  " <> pagePathText p)) <> elAttr "span" [("class", "ins-page-meta")] (esc (pageMeta ps)))
+        elAttr "div" [("class", "ins-page-head")] (el "h3" (esc (pageTitle pg <> " · " <> pagePathText p)) <> elAttr "span" [("class", "ins-page-meta")] (esc (pageMeta ps))
+          <> elAttr "a" [("href", pageUrl (pagePath pg))] (esc "Edit page"))
           <> elAttr
             "div"
             [("class", "ins-page-body"), ("data-page", pagePathText p)]
@@ -302,7 +302,7 @@ dashboard th site facts r refusals =
     frustratedCard =
       card "" $
         el "h2" (statusIcon "crit" "!" <> esc " Rapid repeated clicks")
-          <> para "Three or more quick clicks on the same spot: usually something that looks clickable but responds slowly or not at all."
+          <> para "Three or more quick clicks on one spot can signal a slow response."
           <> if null frustrated
             then para "None so far."
             else table ["On", "Page", "Bursts"] [[esc (targetLabel site k <> maybe "" (\w -> " \x00b7 " <> windowLabel site (ckRoute k) w) (ckWindow k)), esc (routeLabel site (ckRoute k)), num n] | (k, n) <- take 10 frustrated]
@@ -339,7 +339,7 @@ dashboard th site facts r refusals =
                     (el "li" . esc)
                     [ "Per page view: the page (with booking codes and invitation tokens removed), the screen size as phone, tablet or desktop, active time, how far down the page it got, which parts were on screen and for how long, what was clicked, and how the view ended."
                     , "Clicks are recorded as page structure: \x201c" <> "the Book button for 9 December\x201d, \x201c" <> "a link to /gifts\x201d, \x201c" <> "the code field\x201d \x2014 never what anyone typed."
-                    , "Nothing identifies a visitor: no IDs, no cookies, no IP addresses, no browser details, and only the day, not the time. Two page views by the same person cannot be linked."
+                    , "The report stores only the day and omits IDs, cookies, IP addresses and browser details. Two page views by the same person cannot be linked."
                     , "Browsers that send Do Not Track or Global Privacy Control record nothing. Checkout and invitation pages carry no recorder."
                     , "Records are kept for 90 days, then deleted."
                     ]
@@ -409,19 +409,19 @@ pageMap th site path pg ps =
 
 heatSteps :: [(Double, Text, Text)]
 heatSteps =
-  [ (0, "#f1f3f5", "none")
-  , (1, "#cce3fd", "under 1 s")
-  , (3, "#9dc8f7", "1\x2013" <> "3 s")
-  , (6, "#6aabf1", "3\x2013" <> "6 s")
-  , (12, "#338ced", "6\x2013" <> "12 s")
-  , (25, "#2370cd", "12\x2013" <> "25 s")
-  , (1 / 0, "#0f4a96", "25 s +")
+  [ (0, "#e8eee8", "none")
+  , (1, "#c8ebd6", "under 1 s")
+  , (3, "#93d7b4", "1\x2013" <> "3 s")
+  , (6, "#55bb94", "3\x2013" <> "6 s")
+  , (12, "#249578", "6\x2013" <> "12 s")
+  , (25, "#006b54", "12\x2013" <> "25 s")
+  , (1 / 0, "#143d34", "25 s +")
   ]
 
 heatColour :: Double -> Text
 heatColour secs
-  | secs <= 0 = "#f1f3f5"
-  | otherwise = fromMaybe "#0f4a96" (listToMaybe [c | (limit, c, _) <- drop 1 heatSteps, secs <= limit])
+  | secs <= 0 = "#e8eee8"
+  | otherwise = fromMaybe "#143d34" (listToMaybe [c | (limit, c, _) <- drop 1 heatSteps, secs <= limit])
 
 heatLegend :: Html
 heatLegend =
@@ -448,10 +448,10 @@ windowTip site rt wid st views =
 
 windowTable :: SiteSpec -> Route -> PageSpec -> PageStats -> Theme -> Html
 windowTable site rt pg ps th
-  | null rows = para "Nobody has looked at this page yet in these days."
+  | null rows = para "No section activity recorded in this period."
   | otherwise =
       tableRows
-        ["Part of the page", "Seen by", "Per visit", "Clicks", "Did nothing", "Rapid", "Ended"]
+        ["Section", "Seen by", "Per visit", "Clicks", "No effect", "Rapid", "Ended"]
         [ ( [("data-win", windowIdText w)]
           , [ esc (windowLabel site rt w)
             , meter (wsReached x) (psViews ps)
@@ -513,17 +513,6 @@ dailyBars days =
 -- Round a maximum up to a tidy axis value.
 niceTop :: Int -> Int
 niceTop v = fromMaybe v (listToMaybe [c | c <- [4, 8, 12, 20, 40, 60, 80, 100, 200, 400, 600, 800, 1000], c >= v])
-
-sparkline :: [Int] -> Html
-sparkline vs
-  | length vs < 2 = mempty
-  | otherwise =
-      elAttr "svg" [("class", "ins-spark"), ("viewBox", "0 0 120 28"), ("preserveAspectRatio", "none"), ("aria-hidden", "true")] $
-        elAttr "polyline" [("points", T.unwords [pt i v | (i, v) <- zip [0 :: Int ..] vs])] mempty
-  where
-    top = fromIntegral (maximum (1 : vs)) :: Double
-    step = 120 / fromIntegral (length vs - 1) :: Double
-    pt i v = T.pack (showFFloat (Just 1) (fromIntegral i * step) "" <> "," <> showFFloat (Just 1) (26 - 24 * fromIntegral v / top) "")
 
 barList :: [(Text, Int)] -> Html
 barList rows =
@@ -737,94 +726,8 @@ table heads rows = tableRows heads [([], row) | row <- rows]
 -- page map (and the other way round).
 tableRows :: [Text] -> [([(Text, Text)], [Html])] -> Html
 tableRows heads rows =
-  elAttr "table" [("class", "plist ins-table")] $
-    el "thead" (el "tr" (htmlConcat [el "th" (esc h) | h <- heads]))
-      <> el "tbody" (htmlConcat [elAttr "tr" attrs (htmlConcat (map (el "td") row)) | (attrs, row) <- rows])
-
--- ---------------------------------------------------------------------------
--- Style and behaviour
--- ---------------------------------------------------------------------------
-
-insightsCss :: Text
-insightsCss =
-  T.concat
-    [ ".ins{--i1:#191919;--i2:#666;--gl:#e7e7e7;--ax:#c2c2c2;--blue:#257de0;--warn:#fbb315;--crit:#dc3c3d;max-width:1240px}"
-    , ".ins h2{font-size:17px;letter-spacing:-.01em}"
-    , ".ins-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:6px 0 4px}"
-    , ".ins-head h1{font-size:30px;letter-spacing:-.02em;margin:0}.ins-sub{margin:4px 0 0;color:var(--i2);font-size:14px}"
-    , ".ins-range{display:inline-flex;background:#fff;border:1px solid var(--line);border-radius:999px;padding:3px}"
-    , ".ins-range a{padding:6px 14px;border-radius:999px;font-weight:600;font-size:13px;color:var(--i2)}"
-    , ".ins-range a:hover{text-decoration:none;color:var(--i1)}.ins-range a.on{background:var(--i1);color:#fff}"
-    , ".ins-promise{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 18px}"
-    , ".ins-promise span{font-size:12px;font-weight:600;color:#065f46;background:#ecfdf5;border:1px solid #a7f3d0;padding:3px 10px;border-radius:999px}"
-    , ".ins-find{background:linear-gradient(135deg,#0e3d7e 0%,#1757ac 55%,#2370cd 100%);color:#fff;border-radius:14px;padding:20px 24px;margin:0 0 16px;box-shadow:0 10px 30px -18px rgba(14,61,126,.8)}"
-    , ".ins-find h2{color:#fff;margin:0 0 10px;font-size:15px;text-transform:uppercase;letter-spacing:.08em;opacity:.85}"
-    , ".ins-find ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}.ins-find li{display:flex;gap:12px;align-items:baseline;font-size:16px;line-height:1.45}"
-    , ".ins-find-ico{flex:none;width:24px;height:24px;border-radius:8px;background:rgba(255,255,255,.16);display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:13px}"
-    , ".ins-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:0 0 16px}@media(max-width:900px){.ins-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}"
-    , ".ins-kpi{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px 18px 14px;position:relative;overflow:hidden}"
-    , ".ins-kpi .l{font-size:13px;font-weight:700;color:var(--i2)}.ins-kpi .v{font-size:36px;font-weight:800;letter-spacing:-.03em;line-height:1.15;margin:2px 0}"
-    , ".ins-kpi .s{font-size:12px;color:var(--i2)}"
-    , ".ins-spark{position:absolute;right:14px;top:16px;width:96px;height:28px;overflow:visible}.ins-spark polyline{fill:none;stroke:var(--blue);stroke-width:2;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}"
-    , ".ins-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.ins-grid>.card{margin:0 0 16px}@media(max-width:900px){.ins-grid{grid-template-columns:1fr}}"
-    , ".ins-card{border-radius:12px}.ins-p{color:var(--i2);font-size:13px;margin:0 0 10px}.ins-note{color:var(--i2);font-size:12px;margin:12px 0 0}"
-    , ".ins-fgroup{margin:4px 0 12px}.ins-fgt{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--i2);margin:0 0 6px}"
-    , ".ins-fstep{display:grid;grid-template-columns:200px minmax(0,1fr) 150px;gap:10px;align-items:center;padding:5px 6px;border-radius:8px;position:relative}"
-    , ".ins-fstep:hover{background:#f6f8fb}.ins-fl{font-size:13px;font-weight:600}"
-    , ".ins-ftrack{height:22px;background:#f1f3f5;border-radius:4px;overflow:hidden}.ins-fbar{height:100%;background:var(--blue);border-radius:0 4px 4px 0}"
-    , ".ins-fv{font-size:12px;color:var(--i2);display:flex;flex-direction:column;line-height:1.2}.ins-fv b{font-size:15px;color:var(--i1)}"
-    , ".ins-fstep-drop .ins-fv b{color:var(--crit)}.ins-fdrop{display:inline-block;margin-left:8px;font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;color:#fff;background:var(--crit);padding:1px 7px;border-radius:999px;vertical-align:1px}"
-    , "@media(max-width:700px){.ins-fstep{grid-template-columns:1fr 90px}.ins-ftrack{grid-column:1/-1;grid-row:2}}"
-    , ".ins-days{position:relative;height:190px;padding:8px 0 22px}.ins-days-grid{position:absolute;inset:8px 0 22px 0}"
-    , ".ins-gl{position:absolute;left:0;right:0;border-top:1px solid var(--gl)}.ins-gl:first-child{border-top-color:var(--ax)}"
-    , ".ins-gl span{position:absolute;right:0;top:-16px;font-size:11px;color:var(--i2);font-variant-numeric:tabular-nums}"
-    , ".ins-days-bars{position:absolute;inset:8px 0 22px 0;display:flex;align-items:flex-end;gap:2px}"
-    , ".ins-day{flex:1;height:100%;display:flex;align-items:flex-end;cursor:default}.ins-day i{display:block;width:100%;background:var(--blue);border-radius:4px 4px 0 0;min-height:0}"
-    , ".ins-day:hover i{background:#1b64be}.ins-days-x{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:space-between;font-size:11px;color:var(--i2)}"
-    , ".ins-page{padding:18px 20px}.ins-page-head{display:flex;justify-content:space-between;gap:12px;align-items:baseline;flex-wrap:wrap;margin:0 0 12px}"
-    , ".ins-page-head h3{font-size:16px;color:var(--i1);text-transform:none;letter-spacing:-.01em;margin:0}.ins-page-meta{font-size:13px;color:var(--i2)}"
-    , ".ins-page-body{display:grid;grid-template-columns:auto minmax(0,1fr);gap:22px;align-items:start}@media(max-width:820px){.ins-page-body{grid-template-columns:1fr}}"
-    , ".ins-map{position:sticky;top:70px;background:#fafbfc;border:1px solid var(--line);border-radius:10px;padding:10px}.ins-map svg{display:block}"
-    , ".ins-w rect{stroke:#fff;stroke-width:0;transition:stroke-width .1s}.ins-w:hover rect,.ins-w.ins-hl rect{stroke:var(--i1);stroke-width:2}"
-    , ".ins-b-warn{fill:var(--warn);background:var(--warn);color:#0b0b0b}.ins-b-crit{fill:var(--crit);background:var(--crit);color:#fff}"
-    , ".ins-bt{font:800 9px system-ui,sans-serif;text-anchor:middle;fill:#0b0b0b;pointer-events:none}.ins-b-crit+.ins-bt{fill:#fff}"
-    , ".ins-legend{display:flex;flex-wrap:wrap;gap:4px 10px;max-width:240px;margin-top:10px;font-size:11px;color:var(--i2)}.ins-legend-t{width:100%;font-weight:700}"
-    , ".ins-sw{display:inline-flex;align-items:center;gap:4px}.ins-sw>i{width:12px;height:12px;border-radius:3px;display:inline-block}"
-    , ".ins-dot{display:inline-flex!important;align-items:center;justify-content:center;width:16px;height:16px;border-radius:50%;font:800 10px system-ui,sans-serif;font-style:normal;vertical-align:-3px}"
-    , ".ins-table{font-size:13px}.ins-table td,.ins-table th{padding:6px 8px}.ins-table td:first-child{width:100%}.ins-table td:not(:first-child),.ins-table th:not(:first-child){text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}"
-    , ".ins-table tbody tr:hover,.ins-table tr.ins-hl{background:#eef4fd}"
-    , ".ins-meter{display:inline-flex;align-items:center;gap:6px}.ins-meter-t{width:56px;height:6px;background:#eef0f3;border-radius:3px;overflow:hidden;display:inline-block}.ins-meter-t i{display:block;height:100%;background:var(--blue)}"
-    , ".ins-scroll{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin:0 0 12px;font-size:12px;color:var(--i2)}.ins-scroll-t{font-weight:700}"
-    , ".ins-scroll-i{display:inline-flex;align-items:center;gap:6px}.ins-scroll-b{width:64px;height:6px;background:#eef0f3;border-radius:3px;overflow:hidden;display:inline-block}"
-    , ".ins-scroll-b i{display:block;height:100%;background:var(--blue)}.ins-scroll-i b{color:var(--i1);font-variant-numeric:tabular-nums}"
-    , ".ins-bars{display:grid;gap:4px}.ins-bar{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) 44px;gap:10px;align-items:center;padding:3px 4px;border-radius:6px}"
-    , ".ins-bar:hover{background:#f6f8fb}.ins-bar-l{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
-    , ".ins-bar-t{height:10px;background:#f1f3f5;border-radius:3px;overflow:hidden}.ins-bar-t i{display:block;height:100%;background:var(--blue);border-radius:0 3px 3px 0}"
-    , ".ins-bar b{text-align:right;font-size:13px;font-variant-numeric:tabular-nums}"
-    , ".ins-stack{display:flex;gap:2px;height:28px;border-radius:6px;overflow:hidden;margin:4px 0 10px}.ins-stack i{display:block;min-width:4px}"
-    , ".ins-dev-phone{background:#257de0}.ins-dev-tablet{background:#f47230}.ins-dev-desktop{background:#00b894}"
-    , ".ins-stack-legend{display:flex;gap:16px;flex-wrap:wrap;font-size:13px}.ins-stack-legend span{display:inline-flex;align-items:center;gap:6px}"
-    , ".ins-stack-legend i{width:12px;height:12px;border-radius:3px;display:inline-block}.ins-stack-legend b{font-variant-numeric:tabular-nums}"
-    , ".ins-how ul{margin:0;padding-left:18px;color:var(--i2);font-size:13px}.ins-how li{margin:0 0 6px}"
-    , ".ins-tip{position:fixed;z-index:50;pointer-events:none;opacity:0;transition:opacity .08s;background:#191919;color:#efefef;font-size:12px;line-height:1.45;padding:8px 10px;border-radius:8px;max-width:300px;box-shadow:0 8px 24px -10px rgba(0,0,0,.5)}"
-    , ".ins-tip .h{font-weight:700;color:#fff;margin-bottom:2px}"
-    , "[data-tip]{cursor:default}"
-    ]
-
--- Hover: a tooltip for every mark carrying @data-tip@, and on page cards,
--- hovering a window on the map or its table row highlights both.
-insightsJs :: Text
-insightsJs =
-  T.concat
-    [ "<script>(function(){var tip=document.createElement('div');tip.className='ins-tip';tip.setAttribute('role','tooltip');document.body.appendChild(tip);"
-    , "function hl(w,page){document.querySelectorAll('.ins-hl').forEach(function(x){x.classList.remove('ins-hl');});"
-    , "if(!w||!page)return;page.querySelectorAll('[data-win=\"'+w+'\"]').forEach(function(x){x.classList.add('ins-hl');});}"
-    , "document.addEventListener('mouseover',function(e){var t=e.target.closest&&e.target.closest('[data-tip],[data-win]');"
-    , "if(!t){tip.style.opacity=0;hl(null);return;}var text=t.getAttribute('data-tip');"
-    , "if(text){tip.textContent='';text.split('\\n').forEach(function(line,i){var d=document.createElement('div');if(i===0)d.className='h';d.textContent=line;tip.appendChild(d);});tip.style.opacity=1;}else tip.style.opacity=0;"
-    , "hl(t.getAttribute('data-win'),t.closest('[data-page]'));});"
-    , "document.addEventListener('mousemove',function(e){if(tip.style.opacity==='0')return;var x=e.clientX+14,y=e.clientY+14;"
-    , "if(x+tip.offsetWidth>innerWidth-8)x=e.clientX-tip.offsetWidth-14;if(y+tip.offsetHeight>innerHeight-8)y=e.clientY-tip.offsetHeight-14;"
-    , "tip.style.left=x+'px';tip.style.top=y+'px';});"
-    , "})();</script>"
-    ]
+  elAttr "table" [("class", "ins-table")] $
+    el "thead" (el "tr" (htmlConcat [elAttr "th" [("scope","col")] (esc h) | h <- heads]))
+      <> el "tbody" (htmlConcat [elAttr "tr" attrs (htmlConcat (zipWith cell heads row)) | (attrs, row) <- rows])
+  where
+    cell heading = elAttr "td" [("data-label",heading)]

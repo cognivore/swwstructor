@@ -73,6 +73,10 @@ module Swwstructor.Server.Booking
   , lookupCheckoutHold
   , listPendingCheckoutHolds
   , listCheckoutHolds
+  , BookingSnapshot
+  , bookingSnapshot
+  , snapshotTickets, snapshotHolds, snapshotEmails, snapshotDiscount, snapshotAvailability
+  , snapshotPending, snapshotOccupied
   , bookingAvailability
   , occupiedSlotIds
   , setPreferredName
@@ -180,7 +184,12 @@ validPaymentLink url = case T.stripPrefix "https://buy.stripe.com/" url of
   Nothing -> False
 
 classCancelled :: [Ticket] -> Text -> Bool
-classCancelled ts sid = any (\t -> tkCancellation t /= Attending && (redSlotId <$> tkRedemption t) == Just sid) ts
+classCancelled ts sid = any ((== Just sid) . cancelledSlot) ts
+
+cancelledSlot :: Ticket -> Maybe Text
+cancelledSlot t
+  | tkCancellation t == Attending = Nothing
+  | otherwise = redSlotId <$> tkRedemption t
 
 cancelSoldClass :: BookingStore -> Text -> IO (Either Text ())
 cancelSoldClass store sid = modifyData store $ \old@(BookingData policy ts emails holds invites) ->
@@ -489,19 +498,37 @@ occupiedUsage ts holds =
 occupiedFor :: [Ticket] -> [CheckoutHold] -> SlotSpec -> Int
 occupiedFor ts holds = takenFromUsage (occupiedUsage ts holds)
 
+-- | A read-only projection for renderers. In particular, a checkout cannot
+-- change from held to paid between counting held and confirmed places.
+-- This is display data only. Admission still checks the store under its lock.
+data BookingSnapshot = BookingSnapshot
+  { snapshotTickets :: ![Ticket]
+  , snapshotHolds :: ![CheckoutHold]
+  , snapshotEmails :: !ReservationEmails
+  , snapshotDiscount :: !Discount
+  , snapshotAvailability :: [SlotSpec]
+  , snapshotOccupied :: S.Set Text
+  }
+
+snapshotPending :: BookingSnapshot -> [CheckoutHold]
+snapshotPending = filter activeHold . snapshotHolds
+
+bookingSnapshot :: BookingStore -> [SlotSpec] -> IO BookingSnapshot
+bookingSnapshot store slots = do
+  BookingData discount ts emails holds _ <- readMVar (bsVar store)
+  let usage = occupiedUsage ts holds
+      cancelled = S.fromList (mapMaybe cancelledSlot ts)
+      offered = [s {slotTaken = takenFromUsage usage s} | s <- slots, S.notMember (slotIdOf s) cancelled]
+  pure (BookingSnapshot ts holds emails discount offered (M.keysSet usage <> cancelled))
+
 -- | One consistent availability snapshot for all renderers. Active checkout
 -- holds count exactly like reservations; merely reaching their planned expiry
 -- does not remove them. The reconciliation adapter owns terminal evidence.
 bookingAvailability :: BookingStore -> [SlotSpec] -> IO [SlotSpec]
-bookingAvailability store slots = do
-  BookingData _ ts _ holds _ <- readMVar (bsVar store)
-  let usage = occupiedUsage ts holds
-  pure [s {slotTaken = takenFromUsage usage s} | s <- slots, not (classCancelled ts (slotIdOf s))]
+bookingAvailability store slots = snapshotAvailability <$> bookingSnapshot store slots
 
 occupiedSlotIds :: BookingStore -> IO (S.Set Text)
-occupiedSlotIds store = do
-  BookingData _ ts _ holds _ <- readMVar (bsVar store)
-  pure (M.keysSet (occupiedUsage ts holds) <> S.fromList [redSlotId r | t <- ts, tkCancellation t /= Attending, Just r <- [tkRedemption t]])
+occupiedSlotIds store = snapshotOccupied <$> bookingSnapshot store []
 
 -- | Both page rendering and atomic admission use this decision. The caller
 -- supplies only currently offered, upcoming slots; this store owns seats and
@@ -555,9 +582,7 @@ lookupCheckoutHold store code = do
   pure (lookup code [(chCode h, h) | h <- holds])
 
 listPendingCheckoutHolds :: BookingStore -> IO [CheckoutHold]
-listPendingCheckoutHolds store = do
-  BookingData _ _ _ holds _ <- readMVar (bsVar store)
-  pure (filter activeHold holds)
+listPendingCheckoutHolds store = snapshotPending <$> bookingSnapshot store []
 
 -- | Every checkout hold, whatever its state (for the admin's counts).
 listCheckoutHolds :: BookingStore -> IO [CheckoutHold]

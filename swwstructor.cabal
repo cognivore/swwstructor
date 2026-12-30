@@ -19,7 +19,7 @@ license:            MIT
 author:             swwstructor
 maintainer:         jm@memorici.de
 build-type:         Simple
-extra-source-files: README.md
+extra-source-files: README.md, admin/*.css, admin/*.js, admin/*.txt, admin/*.woff2
 
 common warnings
   ghc-options:
@@ -40,12 +40,14 @@ library
     , mtl
     , stickywebwm
     , text
+    , webmonad-contrib
   exposed-modules:
     Swwstructor.Html
     Swwstructor.Money
     Swwstructor.Block
     Swwstructor.Theme
     Swwstructor.Content
+    Swwstructor.Projection
     Swwstructor.Edit
     Swwstructor.Media
     Swwstructor.Templates
@@ -82,6 +84,15 @@ executable swwstructor-server
     Swwstructor.Server.Notify
     Swwstructor.Server.Reminders
     Swwstructor.Server.Admin
+    Swwstructor.Server.Admin.Assets
+    Swwstructor.Server.Admin.Shell
+    Swwstructor.Server.Admin.Operations
+    Swwstructor.Server.Admin.Overview
+    Swwstructor.Server.Revisions
+    Swwstructor.Server.Drafts
+    Swwstructor.Server.Admin.Editor
+    Swwstructor.Server.Admin.History
+    Swwstructor.Server.Admin.Input
     Swwstructor.Server.App
     Swwstructor.Server.CompensationStripe
     Swwstructor.Server.InvitationArtwork
@@ -96,6 +107,7 @@ executable swwstructor-server
   build-depends:
       base
     , HsYAML
+    , file-embed
     , bytestring
     , containers
     , crypton
@@ -106,6 +118,7 @@ executable swwstructor-server
     , http-types
     , memory
     , mtl
+    , network
     , process
     , scotty
     , stickywebwm
@@ -115,7 +128,7 @@ executable swwstructor-server
     , wai
     , wai-extra
     , warp
-    , unix
+    , unix >=2.8
 
 -- The acceptance tests, including the NYT-style front-page benchmark. Pure
 -- (base + containers + text + the engine + this library), hand-rolled harness,
@@ -185,6 +198,15 @@ test-suite payment-code-test
     Swwstructor.Server.Venues
     Swwstructor.Server.Notify
     Swwstructor.Server.Admin
+    Swwstructor.Server.Admin.Assets
+    Swwstructor.Server.Admin.Shell
+    Swwstructor.Server.Admin.Operations
+    Swwstructor.Server.Admin.Overview
+    Swwstructor.Server.Revisions
+    Swwstructor.Server.Drafts
+    Swwstructor.Server.Admin.Editor
+    Swwstructor.Server.Admin.History
+    Swwstructor.Server.Admin.Input
     Swwstructor.Server.App
     Swwstructor.Server.CompensationStripe
     Swwstructor.Server.InvitationArtwork
@@ -199,6 +221,7 @@ test-suite payment-code-test
   build-depends:
       base
     , HsYAML
+    , file-embed
     , bytestring
     , containers
     , crypton
@@ -217,7 +240,7 @@ test-suite payment-code-test
     , wai
     , wai-extra
     , warp
-    , unix
+    , unix >=2.8
 
 test-suite direct-booking-test
   import:           warnings
@@ -271,6 +294,15 @@ test-suite direct-checkout-test
     Swwstructor.Server.Venues
     Swwstructor.Server.Notify
     Swwstructor.Server.Admin
+    Swwstructor.Server.Admin.Assets
+    Swwstructor.Server.Admin.Shell
+    Swwstructor.Server.Admin.Operations
+    Swwstructor.Server.Admin.Overview
+    Swwstructor.Server.Revisions
+    Swwstructor.Server.Drafts
+    Swwstructor.Server.Admin.Editor
+    Swwstructor.Server.Admin.History
+    Swwstructor.Server.Admin.Input
     Swwstructor.Server.App
     Swwstructor.Server.CompensationStripe
     Swwstructor.Server.InvitationArtwork
@@ -285,6 +317,7 @@ test-suite direct-checkout-test
   build-depends:
       base
     , HsYAML
+    , file-embed
     , bytestring
     , containers
     , crypton
@@ -303,7 +336,7 @@ test-suite direct-checkout-test
     , wai
     , wai-extra
     , warp
-    , unix
+    , unix >=2.8
 
 
 test-suite invitation-test

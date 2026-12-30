@@ -1,24 +1,31 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- AI-assisted update (invitation admin), model GPT-6, reasoning effort unavailable.
 -- | Safe presentation projections. Routes retain authority over invitation
 -- lookup, price, expiry, CSRF, purchases and the canonical bearer URL.
 module Swwstructor.Server.InvitationView
   ( InvitationLanding (..)
   , InvitationEvent (..)
   , InvitationRow (..)
+  , InvitationForm (..)
   , InvitationDetail (..)
   , InvitationSaleRow (..)
   , invitationLandingPage
   , invitationsPage
+  , invitationsPageFor
   , invitationDetailPage
   ) where
 
 import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Maybe (isNothing)
+import Data.List (sortOn)
+import qualified Data.Map.Strict as M
+import Data.Maybe (isJust, isNothing)
+import Data.Ord (Down (..))
 import Swwstructor.Html
-import Swwstructor.Money (Price, formatPrice)
-import Swwstructor.Server.Admin (adminDoc, topbar)
+import Swwstructor.Money (Price (..), cents, centsInt, formatPrice)
+import Swwstructor.Server.Admin.Shell (adminDoc, icon)
+import Swwstructor.Server.Admin.Operations (listTools, linkedMetric, metric, copyField, copyCode, timestamp, draftAlert)
 import Swwstructor.Server.InvitationArtwork (brandFontFaces)
 import Swwstructor.Theme (Theme (..), themeCss)
 
@@ -50,6 +57,16 @@ data InvitationRow = InvitationRow
   , irGross :: !Price
   , irFee :: !Price
   , irDetailHref :: !Text
+  }
+
+-- An unaccepted form is scoped to its POST response. In particular, there is
+-- no bearer URL, CSRF field, payment credential or persistence in this type.
+data InvitationForm = InvitationForm
+  { ifName :: !Text
+  , ifTotal :: !Text
+  , ifFee :: !Text
+  , ifScope :: !Text
+  , ifSlot :: !Text
   }
 
 data InvitationSaleRow = InvitationSaleRow
@@ -137,85 +154,152 @@ invitationLandingPage theme value = privateDoc ("An invitation from " <> ilInvit
       <> (if T.null (ieDescription event) then mempty else elAttr "p" [("class","invitation-description")] (esc (ieDescription event)))
       <> checkoutButton (Just sid) ("Book for " <> amount)
 
+-- The index only contains admin paths. The private URL belongs to the
+-- invitation detail, never to the search index or command palette.
 invitationsPage :: Text -> [(Text,Text)] -> [InvitationRow] -> Maybe Text -> Html
-invitationsPage csrf events rows message = adminDoc "Invitations" $ topbar <> elAttr "main" [("class","wrap")] (htmlConcat
-  [ el "h1" (esc "Invitations")
-  , el "p" (esc "Create a reusable invitation for a friend, contact, venue or partner. Share its private link, or download a card to send or print.")
-  , flash message
-  , elAttr "section" [("class","card")] $
-      el "h2" (esc "Create an invitation")
-      <> elAttr "form" [("method","post"),("action","/admin/invitations")] (htmlConcat
+invitationsPage = invitationsPageFor Nothing
+
+invitationsPageFor :: Maybe InvitationForm -> Text -> [(Text,Text)] -> [InvitationRow] -> Maybe Text -> Html
+invitationsPageFor draft csrf events rows message = adminDoc "Invitations" $ box "wrap ops" $ htmlConcat
+  [ if isJust draft then maybe mempty (draftAlert "#new-invitation") message
+      else maybe mempty (elAttr "p" [("class","flash error"), ("role","alert")] . esc) message
+  , box "page-head" (el "h1" (esc "Invitations") <>
+      elAttr "a" [("class","button primary"), ("href","#new-invitation")] (icon "plus" <> esc "New invitation"))
+  , if null rows then note "Give a friend, venue or partner a reusable private link. Download a card to share or print."
+    else box "ops-metrics" $
+        linkedMetric "#invitations-enabled" "Enabled links" (count (length (filter irEnabled rows))) ("of " <> count (length rows) <> " invitations")
+        <> linkedMetric "#invitations-paid" "Paid purchases" (count (sum (map irPurchases rows))) "All invitations"
+        <> metric "Gross sales" (total irGross) "Before refunds"
+        <> metric "Referral fees" (total irFee) "Accrued"
+  , elAttr "details" ([("id","new-invitation"), ("class","card ops-panel"), ("data-ops-create","")]
+      <> [("open","") | null rows || isJust draft]) $
+      elAttr "summary" [("data-command","Create an invitation"), ("data-keywords","partner referral discount new link")] (esc "Create an invitation")
+      <> elAttr "form" [("class","stack"), ("method","post"), ("action","/admin/invitations")] (htmlConcat
         [ csrfField csrf
-        , fieldLabel "invitation-name" "Inviter’s name"
-        , voidElAttr "input" [("type","text"),("id","invitation-name"),("name","name"),("maxlength","100"),("required","required"),("autocomplete","off")]
-        , elAttr "p" [("class","hint")] (esc "Download a card to share with their friends, or a personal card addressed to them. Both use the same reusable invitation link.")
-        , fieldLabel "ticket-price" "Total ticket price (£)"
-        , voidElAttr "input" [("type","number"),("id","ticket-price"),("name","ticketPrice"),("min","0.30"),("max","80"),("step","0.01"),("required","required"),("placeholder","70.00")]
-        , fieldLabel "referral-fee" "Referral fee per ticket (£)"
-        , voidElAttr "input" [("type","number"),("id","referral-fee"),("name","referralFee"),("min","0"),("max","80"),("step","0.01"),("required","required"),("value","0")]
-        , elAttr "p" [("class","hint")] (esc "The referral fee comes out of the ticket price. For a £70 ticket with a £10 fee, the guest pays £70.")
-        , fieldLabel "invitation-scope" "What can guests buy?"
-        , elAttr "select" [("id","invitation-scope"),("name","scope")] (option "general" "A transferable ticket — choose the date later" <> option "event" "A specific class — alternatives only when full")
-        , fieldLabel "invitation-slot" "Class (for a specific-class invitation)"
-        , elAttr "select" [("id","invitation-slot"),("name","slot")] (option "" "Choose a class" <> htmlConcat [option value label | (value,label) <- events])
-        , elAttr "div" [("class","actions")] (elAttr "button" [("class","primary"),("type","submit")] (esc "Create invitation"))
+        , el "label" (esc "Inviter’s name" <> voidElAttr "input"
+            [("type","text"), ("id","invitation-name"), ("name","name"), ("value",ifName input), ("maxlength","100"), ("required",""), ("autocomplete","off")])
+        , box "row" (amountField "ticket-price" "ticketPrice" "Total ticket price (£)" (ifTotal input) "70.00"
+                 <> amountField "referral-fee" "referralFee" "Referral fee per ticket (£)" (ifFee input) "0")
+        , elAttr "p" [("id","invitation-preview"), ("class","hint"), ("role","status")] (esc "The referral fee comes out of the total ticket price.")
+        , box "row" $
+            el "label" (esc "What can guests buy?" <>
+              elAttr "select" [("id","invitation-scope"), ("name","scope")]
+                (option "general" "Transferable ticket"
+                <> elAttr "option" ([("value","event")] <> [("selected","") | dated]
+                     <> [("disabled","") | null events && not dated]) (esc "Specific class")))
+            <> el "label" (esc "Class" <>
+              elAttr "select" [("id","invitation-slot"), ("name","slot")]
+                (option "" "Choose a class" <> htmlConcat [elAttr "option" ([("value",value)] <>
+                  [("selected","") | value == ifSlot input]) (esc label) | (value,label) <- classOptions]))
+        , if null events then box "inline" (note "Guests choose a date later. No upcoming classes are scheduled."
+            <> elAttr "a" [("href","/admin/bookings#create-class")] (esc "Schedule a class"))
+          else note "A transferable ticket lets guests choose a date later. A specific class offers alternatives only when full."
+        , box "actions" (elAttr "button" [("class","primary"), ("type","submit")] (esc "Create invitation")
+            <> note "You’ll get a reusable link and two designs for sharing or printing.")
         ])
-  , elAttr "section" [("class","card")] $
-      el "h2" (esc "Your invitations")
-      <> if null rows then el "p" (esc "No invitations yet.") else table
-          ["Inviter", "Ticket", "Status", "Paid purchases", "Gross sales", "Referral fees accrued"]
-          [ [ elAttr "a" [("href",irDetailHref row)] (esc (irName row)) <> elAttr "p" [("class","hint")] (esc (irScope row))
-            , esc (irTier row), esc (status (irEnabled row)), esc (T.pack (show (irPurchases row)))
-            , esc (formatPrice (irGross row)), esc (formatPrice (irFee row))
-            ] | row <- rows ]
-  , feeNote
-  ])
+  , if null rows then mempty else elAttr "section" [("id","invitations"), ("class","card stack"), ("data-ops-list","")] $
+      el "h2" (esc ("Your invitations · " <> count (length rows)))
+      <> listTools "Find an invitation" "Inviter, class or price"
+           [("","All invitations"), ("enabled","Enabled"), ("disabled","Disabled"), ("paid","With purchases")]
+      <> box "ops-list" (htmlConcat (map invitation rows))
+      <> feeNote
+  ]
+  where
+    input = maybe (InvitationForm "" "" "0" "general" "") id draft
+    -- A shared schedule may appear on multiple pages. Match the first
+    -- definition of a class, as the invitation handler does.
+    classOptions = M.toAscList (M.fromListWith (flip const) events)
+    dated = ifScope input == "event"
+    -- Decimal text fields can retain even a malformed amount for correction.
+    amountField ident name label value example = el "label" (esc label <> voidElAttr "input"
+      [("type","text"), ("inputmode","decimal"), ("id",ident), ("name",name), ("value",value)
+      , ("pattern","[0-9]{1,6}([.][0-9]{1,2})?"), ("title","Enter pounds with up to two decimal places.")
+      , ("placeholder",example), ("required",""), ("autocomplete","off")])
+    total field = T.intercalate " + " [formatPrice (cents currency value) | (currency,value) <- M.toAscList amounts]
+      where amounts = M.fromListWith (+) [(priceCurrency p, centsInt (priceAmount p)) | row <- rows, let p = field row]
+    invitation row =
+      let group = if irEnabled row then "enabled" else "disabled"
+          title = box "ops-grow" (el "strong" (esc (irName row)) <> note (irScope row) <> note (irTier row))
+       in elAttr "a" [("href",irDetailHref row), ("class","ops-invitation ops-line")
+                    , ("data-status",group <> if irPurchases row > 0 then " paid" else "")
+                    , ("data-search", T.unwords [irName row, irScope row, irTier row])] $
+          title <> status (irEnabled row) <> box "ops-totals"
+            (tally "Paid" (count (irPurchases row)) <> tally "Gross" (formatPrice (irGross row)) <> tally "Fees" (formatPrice (irFee row)))
+          <> icon "arrow-right"
 
 invitationDetailPage :: InvitationDetail -> Maybe Text -> Html
-invitationDetailPage value message = adminDoc "Invitation details" $ topbar <> elAttr "main" [("class","wrap")] (htmlConcat
-  [ elAttr "a" [("href","/admin/invitations")] (esc "← Invitations")
-  , el "h1" (esc (idName value))
-  , flash message
-  , elAttr "section" [("class","card")] $ htmlConcat
-      [ el "p" (esc (idTier value <> "; " <> idScope value <> "; " <> status (idEnabled value)))
-      , fieldLabel "invitation-link" "Private invitation link"
-      , voidElAttr "input" [("type","text"),("id","invitation-link"),("value",idShareUrl value),("readonly","readonly"),("autocomplete","off")]
-      , elAttr "p" [("class","hint")] (esc "Anyone with this link can use the invitation. Share it with your guests; it can be used for more than one purchase.")
-      , elAttr "div" [("class","actions")] $ htmlConcat
-          [ elAttr "a" [("href",idShareUrl value),("rel","noreferrer"),("target","_blank")] (esc "Open invitation")
-          ]
-      , el "h2" (esc "Download invitation cards")
-      , el "h3" (esc "For sharing with friends")
-      , elAttr "p" [("class","hint")] (esc ("“Okashi School and " <> idName value <> " invite you to a mochi-making class.”"))
-      , elAttr "div" [("class","actions")] $ htmlConcat
-          [ elAttr "a" [("href",idPdfUrl value),("download","")] (esc "Shared card PDF")
-          , elAttr "a" [("href",idPngUrl value),("download","")] (esc "Shared card PNG")
-          ]
-      , el "h3" (esc ("Addressed to " <> idName value))
-      , elAttr "p" [("class","hint")] (esc ("“Dear " <> idName value <> ", you are invited to a mochi-making class.”"))
-      , elAttr "div" [("class","actions")] $ htmlConcat
-          [ elAttr "a" [("href",idPersonalPdfUrl value),("download","")] (esc "Personal card PDF")
-          , elAttr "a" [("href",idPersonalPngUrl value),("download","")] (esc "Personal card PNG")
-          ]
-      , elAttr "form" [("method","post"),("action",idDisableAction value)] $
-          csrfField (idCsrf value)
-          <> voidElAttr "input" [("type","hidden"),("name","enabled"),("value",if idEnabled value then "no" else "yes")]
-          <> elAttr "div" [("class","actions")] (elAttr "button" [("type","submit"),("class","danger")] (esc (if idEnabled value then "Disable this invitation" else "Enable this invitation")))
-          <> elAttr "p" [("class","hint")] (esc "Disabling stops new purchases through this link. Previously purchased tickets stay valid.")
-      , if idEnabled value then mempty else
-          elAttr "form" [("method","post"),("action",idDeleteAction value)] $
-            csrfField (idCsrf value)
-            <> elAttr "p" [("class","hint")] (esc "Unused invitations can be deleted permanently. Invitations with checkout or purchase history are kept for your records.")
-            <> elAttr "div" [("class","actions")] (elAttr "button" [("type","submit"),("class","danger")] (esc "Delete unused invitation permanently"))
-      ]
-  , elAttr "section" [("class","card")] $
+invitationDetailPage value message = adminDoc "Invitation details" $ box "wrap ops" $ htmlConcat
+  [ box "inline" (elAttr "a" [("href","/admin/invitations")] (esc "← Invitations"))
+  , maybe mempty (elAttr "p" [("class","flash error"), ("role","alert")] . esc) message
+  , box "page-head" (el "h1" (esc (idName value)) <> status enabled)
+  , box "ops-metrics" $
+      metric "Paid purchases" (count (idPurchases value)) "All time"
+      <> metric "Gross sales" (formatPrice (idGross value)) "Before refunds"
+      <> metric "Referral fees" (formatPrice (idFee value)) "Accrued"
+  , box "card stack" $
+      box "page-head" (el "h2" (esc (idTier value)) <>
+        elAttr "a" [("class","ops-external"), ("href",idShareUrl value), ("rel","noreferrer"), ("target","_blank")]
+          (esc "Open invitation" <> icon "arrow-up-right"))
+      <> el "p" (esc (idScope value))
+      <> (if enabled then note "Anyone with this private link can use it for more than one purchase."
+          else box "ops-notice" (icon "alert" <> esc "New purchases are disabled. Previously purchased tickets stay valid."))
+      <> copyField "invitation-link" "Private invitation link" (idShareUrl value)
+  , box "ops-cards" $
+      card "For sharing with friends" ("“Okashi School and " <> idName value <> " invite you to a mochi-making class.”")
+        "Shared card" (idPdfUrl value) (idPngUrl value)
+      <> card ("Addressed to " <> idName value) ("“Dear " <> idName value <> ", you are invited to a mochi-making class.”")
+        "Personal card" (idPersonalPdfUrl value) (idPersonalPngUrl value)
+  , elAttr "section" [("id","sales"), ("class","card stack"), ("data-ops-list","")] $
       el "h2" (esc "Sales from this invitation")
-      <> el "p" (esc (T.pack (show (idPurchases value)) <> " paid purchases, " <> formatPrice (idGross value) <> " gross sales, " <> formatPrice (idFee value) <> " referral fees accrued"))
-      <> if null (idSales value) then el "p" (esc "No paid purchases yet.") else table
-          ["Purchased", "Ticket code", "Payment reference", "Status", "Price", "Referral fee"]
-          [ map esc [isrPurchasedAt row,isrCode row,isrPaymentReference row,isrStatus row,formatPrice (isrPrice row),formatPrice (isrFee row)] | row <- idSales value ]
-  , feeNote
-  ])
+      <> (if null (idSales value) then note "No paid purchases yet." else
+          listTools "Find a purchase" "Ticket, payment reference or date" []
+          <> box "ops-list" (htmlConcat (map sale (sortOn (Down . isrPurchasedAt) (idSales value)))) <> feeNote)
+  , box "card stack" (el "h2" (esc "Invitation access")
+      <> elAttr "form" ([("class","ops-line"), ("method","post"), ("action",idDisableAction value)] <>
+          [("data-confirm","Disable the invitation from " <> idName value <> "? This stops new purchases. Existing tickets stay valid.") | enabled]) (
+          csrfField (idCsrf value)
+          <> voidElAttr "input" [("type","hidden"), ("name","enabled"), ("value",if enabled then "no" else "yes")]
+          <> box "ops-grow" (note (if enabled then "Disabling stops new purchases. Existing tickets stay valid."
+                                  else "Enabling lets anyone with the same link or printed card buy again."))
+          <> elAttr "button" [("type","submit"), ("class",if enabled then "danger" else "primary")]
+               (esc (if enabled then "Disable invitation" else "Enable invitation")))
+      <> (if enabled || idPurchases value > 0 then mempty else
+          elAttr "form" [("class","ops-line"), ("method","post"), ("action",idDeleteAction value)
+            , ("data-confirm","Permanently delete the invitation from " <> idName value <> "? Its link and printed cards will stop working. This cannot be undone.")] (
+              csrfField (idCsrf value)
+              <> box "ops-grow" (note "Only unused invitations can be deleted. Invitations with checkout or purchase history are kept for your records.")
+              <> elAttr "button" [("type","submit"), ("class","danger")] (esc "Delete unused invitation permanently"))))
+  ]
+  where
+    enabled = idEnabled value
+    card title copy variant pdf png = box "card stack" (el "h2" (esc title) <> note copy <>
+      box "actions" (download variant pdf "PDF" <> download variant png "PNG"))
+    download variant url format = elAttr "a" [("href",url), ("class","button"), ("download","")] $
+      icon "download" <> esc (variant <> " " <> format)
+    sale row = elAttr "article" [("class","ops-line"), ("data-status","")
+                   , ("data-search",T.unwords [isrCode row,isrPaymentReference row,isrPurchasedAt row,timestamp (isrPurchasedAt row)])] $
+      box "ops-grow" (el "strong" (esc (isrStatus row)) <> note (timestamp (isrPurchasedAt row))
+        <> copyCode "ticket code" (isrCode row) <> copyCode "payment reference" (isrPaymentReference row))
+      <> box "ops-totals" (tally "Price" (formatPrice (isrPrice row)) <> tally "Referral fee" (formatPrice (isrFee row)))
+
+box :: Text -> Html -> Html
+box cls = elAttr "div" [("class", cls)]
+
+count :: Int -> Text
+count = T.pack . show
+
+note :: Text -> Html
+note = elAttr "p" [("class","hint")] . esc
+
+tally :: Text -> Text -> Html
+tally label amount = box "ops-tally" (el "small" (esc label) <> el "strong" (esc amount))
+
+status :: Bool -> Html
+status enabled = elAttr "span" [("class", if enabled then "pill on" else "pill off")]
+  (esc (if enabled then "Enabled" else "Disabled"))
+
+feeNote :: Html
+feeNote = note "Referral fees accrue before refunds or settlements. This report records amounts owed. Payouts are handled separately."
 
 privateDoc :: Text -> Text -> Html -> Html
 privateDoc title css body = rawHtml "<!DOCTYPE html>" <> elAttr "html" [("lang","en")] (
@@ -249,23 +333,5 @@ landingCss = brandFontFaces <> T.unlines
 csrfField :: Text -> Html
 csrfField value = voidElAttr "input" [("type","hidden"),("name","csrf"),("value",value)]
 
-fieldLabel :: Text -> Text -> Html
-fieldLabel ident = elAttr "label" [("for",ident)] . esc
-
 option :: Text -> Text -> Html
 option value = elAttr "option" [("value",value)] . esc
-
-flash :: Maybe Text -> Html
-flash = maybe mempty (elAttr "p" [("class","flash"),("role","status")] . esc)
-
-status :: Bool -> Text
-status True = "Enabled"
-status False = "Disabled"
-
-feeNote :: Html
-feeNote = elAttr "p" [("class","muted")] (esc "Referral fees are accrued before refunds or settlements. This page records amounts owed; it does not make payouts.")
-
-table :: [Text] -> [[Html]] -> Html
-table headings rows = elAttr "div" [("style","overflow-x:auto")] $ elAttr "table" [("class","plist")] $
-  el "thead" (el "tr" (htmlConcat (map (el "th" . esc) headings)))
-  <> el "tbody" (htmlConcat [el "tr" (htmlConcat (map (el "td") row)) | row <- rows])

@@ -29,7 +29,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock (UTCTime)
-import Swwstructor.Media (MediaKind, isHeicBytes, isSafeMediaName, mediaFileName, sniffKind)
+import Swwstructor.Media (isHeicBytes, isSafeMediaName, mediaFileName, sniffKind)
 import System.Directory
   ( createDirectoryIfMissing
   , doesDirectoryExist
