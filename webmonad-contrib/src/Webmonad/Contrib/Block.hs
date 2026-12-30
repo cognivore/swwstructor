@@ -52,6 +52,7 @@ module Webmonad.Contrib.Block
     -- * Interpreters
   , Classes (..)
   , defaultClasses
+  , PageRole (..), inPage
   , renderBlock
   , previewBlock
   , HtmlBlock (..)
@@ -280,11 +281,8 @@ instance BlockSym HtmlBlock where
     elAttr "div" [("class", "sww-compact-brand")] $
       elAttr "a" [("class", "sww-brandlink"), ("href", "/")] (esc t)
         <> maybe mempty (\txt -> elAttr "p" [("class", "sww-compact-tagline")] (esc txt)) tag
-  heading t = HtmlBlock $ elAttr "h2" [("class", "sww-heading")] (esc t)
-  headingLink t h =
-    HtmlBlock $
-      elAttr "h2" [("class", "sww-heading")] $
-        elAttr "a" [("class", "sww-headlink"), ("href", safeHref h)] (esc t)
+  heading t = HtmlBlock (headlineHtml "h2" t Nothing)
+  headingLink t h = HtmlBlock (headlineHtml "h2" t (Just h))
   subhead t = HtmlBlock $ markdownProse "sww-subhead" t
   kicker t = HtmlBlock $ elAttr "span" [("class", "sww-kicker")] (esc t)
   paragraph t = HtmlBlock $ markdownProse "sww-paragraph" t
@@ -294,25 +292,8 @@ instance BlockSym HtmlBlock where
     HtmlBlock $
       elAttr "div" [("class", "sww-brand")] $
         elAttr "a" [("href", "/"), ("class", "sww-brandlink")] (esc t)
-  navBar links =
-    HtmlBlock $
-      elAttr "nav" [("class", "sww-nav")] $
-        htmlConcat
-          [ elAttr "a" [("class", "sww-navlink"), ("href", safeHref (navHref l))] (esc (navLabel l))
-          | l <- links
-          ]
-  figureBox cap src =
-    HtmlBlock $ case src of
-      Just url ->
-        elAttr "div" [("class", "sww-figure sww-figure-img")] $
-          elAttr "img" [("class", "sww-img"), ("src", safeHref url), ("alt", cap), ("loading", "lazy")] mempty
-            <> figcap cap
-      Nothing ->
-        elAttr "div" [("class", "sww-figure"), ("role", "img"), ("aria-label", cap)] (figcap cap)
-    where
-      figcap c
-        | T.null c = mempty
-        | otherwise = elAttr "span" [("class", "sww-figcap")] (esc c)
+  navBar = HtmlBlock . navigation ""
+  figureBox cap src = HtmlBlock (picture False cap src)
   priceTag p = HtmlBlock $ elAttr "span" [("class", "sww-price")] (esc (formatPrice p))
   buyButton (BuyTarget tgt) lbl =
     HtmlBlock $
@@ -335,6 +316,51 @@ instance BlockSym HtmlBlock where
   upcomingClasses key title intro filters offers =
     HtmlBlock (offerCards defaultClasses key title intro filters offers)
   ruleLine = HtmlBlock $ elAttr "hr" [("class", "sww-rule")] mempty
+
+headlineHtml :: Text -> Text -> Maybe Text -> Html
+headlineHtml tag title target =
+  elAttr tag [("class", "sww-heading")] $ case target of
+    Nothing -> esc title
+    Just url -> elAttr "a" [("class","sww-headlink"), ("href",safeHref url)] (esc title)
+
+navigation :: Text -> [NavLink] -> Html
+navigation path links =
+  elAttr "nav" [("class", "sww-nav")] $
+    htmlConcat
+      [ elAttr "a" ([("class", "sww-navlink"), ("href", safeHref (navHref l))]
+          <> [("aria-current", "page") | not (T.null path), navHref l == path]) (esc (navLabel l))
+      | l <- links
+      ]
+
+picture :: Bool -> Text -> Maybe Text -> Html
+picture priority cap src = case src of
+  Just url ->
+    elAttr "div" [("class", "sww-figure sww-figure-img")] $
+      voidElAttr "img" ([("class", "sww-img"), ("src", safeHref url), ("alt", cap)] <> loading)
+        <> figcap
+  Nothing ->
+    elAttr "div" [("class","sww-figure"), ("role","img"), ("aria-label",cap)] figcap
+  where
+    loading | priority = [("fetchpriority","high")]
+            | otherwise = [("loading","lazy")]
+    figcap | T.null cap = mempty
+           | otherwise = elAttr "span" [("class","sww-figcap")] (esc cap)
+
+-- | A window's role in the expanded reading order. The same section may
+-- lead one page and appear after a heading elsewhere.
+data PageRole = PageTitle | LeadImage | Ordinary deriving (Eq, Show)
+
+-- | Decorate an HTML interpreter with document-level semantics. Keep these
+-- decisions out of the stored content and off the resize path.
+inPage :: Text -> Classes -> (Block -> Html) -> PageRole -> Block -> Html
+inPage path classes draw role b = case b of
+  BNavBar links -> navigation path links
+  BHeading title | role == PageTitle -> headlineHtml "h1" title Nothing
+  BHeadingLink title href | role == PageTitle -> headlineHtml "h1" title (Just href)
+  BFigureBox caption url | role == LeadImage -> picture True caption url
+  BUpcomingClasses key title intro filters offers ->
+    offerCardsAt (role == PageTitle) classes key title intro filters offers
+  _ -> draw b
 
 -- | Presentation policy shared by the reservation and booking widgets. The
 -- host chooses the routes. Visible labels and destinations are escaped by
@@ -429,10 +455,13 @@ redeemForm display key maxWeekly filters classes =
               <> elAttr "em" [("class", "sww-slotcard-free")] (esc freeLabel)
 
 offerCards :: Classes -> Text -> Maybe Text -> Maybe Text -> [AreaFilter] -> [ClassOffer] -> Html
-offerCards display key title intro filters offers =
+offerCards = offerCardsAt True
+
+offerCardsAt :: Bool -> Classes -> Text -> Maybe Text -> Maybe Text -> [AreaFilter] -> [ClassOffer] -> Html
+offerCardsAt primary display key title intro filters offers =
   elAttr "section" [("class", "sww-upcoming"), ("data-upcoming", key), ("aria-label", "Upcoming classes")] $
     elAttr "div" [("class", "sww-upcoming-heading")] (
-      elAttr "h1" [] (esc (maybe "Book your next class" id title))
+      elAttr (if primary then "h1" else "h2") [] (esc (maybe "Book your next class" id title))
         <> maybe mempty (\t -> elAttr "p" [] (markdownInline t)) intro
     )
       <> if null offers
@@ -465,7 +494,7 @@ offerCards display key title intro filters offers =
             ("aria-labelledby", cardId n <> "-date")] <> maybe [] (\i -> [("data-class-filter", T.pack (show i))]) (filterOf s)) $
             elAttr "div" [("class", "sww-class-head" <> maybe "" (const " sww-class-head-compass") (coCompass offer))] (
               elAttr "div" [("class", "sww-class-when")] (
-                elAttr "h2" [("id", cardId n <> "-date")] (esc (day <> " " <> monthYear))
+                elAttr (if primary then "h2" else "h3") [("id", cardId n <> "-date")] (esc (day <> " " <> monthYear))
                   <> elAttr "p" [] (esc (dow <> ", " <> slotStart s <> "–" <> slotEnd s))
               )
                 <> maybe mempty compassMark (coCompass offer)

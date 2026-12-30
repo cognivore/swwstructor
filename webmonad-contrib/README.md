@@ -66,6 +66,28 @@ Use `includeIssues` for missing, duplicate or cyclic definitions, and
 fills catalogue and schedule sections from a host-supplied snapshot. Save
 the authored site and recompute this view when availability changes.
 
+## Publish a page
+
+Use `Site.renderPublication` with the resolved sections, theme and a
+`Publication` record. Set `publicationPath` for active navigation,
+`publicationDescription` for the page description and optionally
+`publicationStyle` for a same-origin stylesheet. Every top-level template
+has a stable `data-section` attribute. Style `[data-section="hero"]` or
+`.sww-win-headline` independently of position. The renderer assigns one
+leading title and gives the first photo fetch priority after expanding
+shared content.
+
+`Public` enables the interactive clients and any host-supplied analytics.
+`Preview` is script-free for a sandboxed editor. `Showcase` uses a
+browser-only review dialog and omits analytics. The host must still reject
+external effects server-side and supply sample data.
+
+`Edit` provides pure changes to pages, sections and shared definitions.
+`makeShared` can reuse all identical copies. `Partials` supplies the
+dependency index used to review the impact of a change, and to reject
+cycles. The publishing host owns authentication, concurrency, storage,
+side effects and provider-specific adapters.
+
 ## Checks
 
 ```sh

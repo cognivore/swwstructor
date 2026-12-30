@@ -10,6 +10,7 @@ module Webmonad.Contrib.Site
   , Tracker (..)
   , Insights (..)
   , PageMode (..)
+  , Publication (..), defaultPublication, renderPublication
   , pageContentWidth
   , pagePad
   , renderStage
@@ -28,13 +29,14 @@ module Webmonad.Contrib.Site
   ) where
 
 import Data.FileEmbed (embedStringFile, makeRelativeToProject)
+import Data.List (find)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
 import Data.Text (Text)
 import qualified Data.Text as T
 import Webmonad.Contrib.Block
   ( Block (..), Classes, HtmlBlock (runHtmlBlock), buildBlock, defaultClasses
-  , heading, paragraph, previewBlock, renderBlock
+  , PageRole (..), inPage, heading, paragraph, previewBlock, renderBlock
   )
 import Webmonad.Contrib.Html
   ( Html
@@ -45,8 +47,10 @@ import Webmonad.Contrib.Html
   , rawHtml
   , voidElAttr
   )
-import Webmonad.Contrib.Responsive (figureStyle, runResponsive)
-import Webmonad.Contrib.Templates (Section (secBlocks, secLayout))
+import Webmonad.Contrib.Content (SectionSpec)
+import Webmonad.Contrib.Edit (sectionTagOf)
+import Webmonad.Contrib.Responsive (figureStyle, runResponsiveSections)
+import Webmonad.Contrib.Templates (Section (secBlocks, secLayout), renderSections)
 import Webmonad.Contrib.Theme (Theme, themeCss, themeFontLink, themeMaxWidth)
 import StickyWM
   ( Ctx (Ctx)
@@ -103,7 +107,10 @@ renderStageUsing draw th overrides section vp =
 -- | Responsive placement with intrinsic heights, using the same IDs and
 -- blocks as 'renderStageUsing'. Include 'themeCss' in the containing page.
 renderResponsiveStage :: (Block -> Html) -> Theme -> Section -> Html
-renderResponsiveStage draw th section =
+renderResponsiveStage draw = renderGroups [] (const draw)
+
+renderGroups :: [Text] -> (Win -> Block -> Html) -> Theme -> Section -> Html
+renderGroups kinds draw th section =
   elAttr "div"
     [ ("class", "sww-stage")
     , ("data-responsive", "grid")
@@ -112,11 +119,30 @@ renderResponsiveStage draw th section =
         <> ";width:min(100%," <> px (fromIntegral (max 1 (themeMaxWidth th)))
         <> ",max(" <> px minimumColumn <> ",100% - " <> px (2 * pagePad) <> "));")
     ]
-    (runResponsive (build (secLayout section)) (\w -> renderBox draw section w (figureStyle w)))
+    (runResponsiveSections kinds (build (secLayout section)) (\w -> renderBox (draw w) section w (figureStyle w)))
 
 -- | A preview cannot opt in to analytics, booking enhancements or email
 -- scripts. It still renders every block using the same CSS as a public page.
-data PageMode = Public (Maybe Analytics) | Preview
+data PageMode = Public (Maybe Analytics) | Preview | Showcase
+
+-- | Deployment-owned presentation. No CMS field accepts executable markup
+-- or CSS. A local stylesheet and the current path are optional. Both editor
+-- and public pages use the same template names and layout interpreter.
+data Publication = Publication
+  { publicationClasses :: !Classes
+  , publicationStyle :: !(Maybe Text)
+  , publicationPath :: !Text
+  , publicationDescription :: !(Maybe Text)
+  } deriving (Eq, Show)
+
+defaultPublication :: Publication
+defaultPublication = Publication defaultClasses Nothing "" Nothing
+
+-- | Compose an already resolved page (including the results of integrations).
+-- The interactive showcase uses local examples and never loads analytics.
+renderPublication :: Publication -> PageMode -> Theme -> Text -> Maybe Text -> [SectionSpec] -> Html
+renderPublication config mode th title footer sections =
+  published config (map sectionTagOf sections) mode th title footer (renderSections sections)
 
 -- | A complete responsive document. The viewport argument is preserved for
 -- source compatibility. The browser's actual viewport governs this layout.
@@ -130,12 +156,49 @@ renderPreviewPage = renderPageWith defaultClasses Preview
 -- | Choose the host's class copy and routes and whether to enable clients.
 renderPageWith :: Classes -> PageMode -> Theme -> Text -> Maybe Text -> Section -> Viewport -> Html
 renderPageWith classes mode th title footer section _ =
-  renderDocument th analytics title footer $
-    el "main" (renderResponsiveStage draw th section) <> scripts
+  published defaultPublication {publicationClasses = classes} [] mode th title footer section
+
+published :: Publication -> [Text] -> PageMode -> Theme -> Text -> Maybe Text -> Section -> Html
+published config kinds mode th title footer section =
+  renderDocumentWith extra th analytics title footer $
+    banner <> elAttr "main" [("data-page",path) | not (T.null path)] (renderGroups kinds perWindow th section) <> scripts
   where
-    (draw, analytics, scripts) = case mode of
-      Preview -> (previewBlock classes, Nothing, mempty)
-      Public an -> (renderBlock classes, an, pageScripts section)
+    path = publicationPath config
+    classes = publicationClasses config
+    -- Walk in reading order, never lexical ID order (s10 precedes s2).
+    firstWith p = wId <$> find (maybe False p . (\w -> M.lookup (wId w) (secBlocks section))) windows
+    windows = leaves (secLayout section)
+    isTitle BHeading{} = True
+    isTitle BHeadingLink{} = True
+    isTitle BUpcomingClasses{} = True
+    isTitle _ = False
+    isImage (BFigureBox _ (Just _)) = True
+    isImage _ = False
+    primary = firstWith isTitle
+    leadImage = firstWith isImage
+    role w
+      | Just (wId w) == primary = PageTitle
+      | Just (wId w) == leadImage = LeadImage
+      | otherwise = Ordinary
+    perWindow w = inPage path classes draw (role w)
+    extra = htmlConcat $
+      [voidElAttr "link" [("rel","stylesheet"),("href",href)]
+       | Just href <- [publicationStyle config], "/" `T.isPrefixOf` href,
+         not ("//" `T.isPrefixOf` href || T.any (== '\\') href)]
+      <> [voidElAttr "meta" [("name","description"),("content",desc)]
+         | Just desc <- [publicationDescription config], not (T.null desc)]
+    (draw, analytics, banner, scripts) = case mode of
+      Preview -> (previewBlock classes, Nothing, mempty, mempty)
+      Public an -> (renderBlock classes, an, mempty, pageScripts section)
+      Showcase ->
+        ( previewBlock classes, Nothing
+        , elAttr "aside" [("class","sww-showcase"),("aria-label","Private preview")] $
+            el "strong" (esc "Preview") <> esc " · Sample dates and prices. No payments or reservations."
+        , pageScripts section <> el "script" (rawHtml showcaseJs)
+        )
+
+showcaseJs :: Text
+showcaseJs = $(makeRelativeToProject "client/showcase.js" >>= embedStringFile)
 
 -- | A fixed-viewport document with analytical placement.
 renderStaticPage :: Theme -> Text -> Section -> Viewport -> Html
@@ -208,13 +271,16 @@ renderChrome th title body =
   renderDocument th Nothing title (Just "") body
 
 renderDocument :: Theme -> Maybe Analytics -> Text -> Maybe Text -> Html -> Html
-renderDocument th an title footer body =
+renderDocument = renderDocumentWith mempty
+
+renderDocumentWith :: Html -> Theme -> Maybe Analytics -> Text -> Maybe Text -> Html -> Html
+renderDocumentWith extra th an title footer body =
   rawHtml "<!DOCTYPE html>"
     <> elAttr
       "html"
       [("lang", "en")]
       ( htmlConcat
-          [ el "head" (headContent th an title)
+          [ el "head" (headContent th an title <> extra)
           , el "body" (body <> footerHtml footer)
           ]
       )

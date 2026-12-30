@@ -129,7 +129,7 @@
           form.elements.expectedAmount.value = amount;
           form.elements.expectedCurrency.value = currency;
           form.querySelector(".sww-class-submit").textContent =
-            "Book " + form.dataset.bookDate + " — " + priceLabel;
+            (form.dataset.bookLabel || "Book") + " " + form.dataset.bookDate + " — " + priceLabel;
         }
         form.addEventListener("change", updatePrice);
         updatePrice();

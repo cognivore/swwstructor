@@ -7,6 +7,7 @@
 module Webmonad.Contrib.Responsive
   ( Responsive
   , runResponsive
+  , runResponsiveSections
   , responsiveCss
   , figureStyle
   ) where
@@ -18,10 +19,20 @@ import Webmonad.Contrib.Html (Html, elAttr, htmlConcat)
 
 -- | Fold a document with 'StickyWM.build', then supply the renderer for each
 -- window. The interpreter has no dependency on the block or site vocabulary.
-newtype Responsive = Responsive {runResponsive :: (Win -> Html) -> Html}
+type Attrs = [(Text,Text)]
+newtype Responsive = Responsive (Attrs -> [Text] -> (Win -> Html) -> Html)
+
+runResponsive :: Responsive -> (Win -> Html) -> Html
+runResponsive = runResponsiveSections []
+
+-- | Label the top-level groups with their template kind. Styling then
+-- survives page reordering and reuse, without any additional grid boxes
+-- or dependence on positional window IDs. Untagged children still render.
+runResponsiveSections :: [Text] -> Responsive -> (Win -> Html) -> Html
+runResponsiveSections kinds (Responsive draw) = draw [] kinds
 
 instance LayoutSym Responsive where
-  leaf w = Responsive ($ w)
+  leaf w = Responsive (\_ _ render -> render w)
   stack = group [("class", "sww-stack")]
   splitN _ [] = stack []
   splitN gutter columns =
@@ -34,8 +45,10 @@ instance LayoutSym Responsive where
       tracks = "--sww-tracks:" <> T.unwords (map track widths) <> ";--sww-gutter:" <> px gutter <> ";"
 
 group :: [(Text, Text)] -> [Responsive] -> Responsive
-group attrs children = Responsive $ \render ->
-  elAttr "div" attrs (htmlConcat [child render | Responsive child <- children])
+group attrs children = Responsive $ \extra kinds render ->
+  let labels = map (\kind -> [("data-section",kind)]) kinds <> repeat []
+   in elAttr "div" (attrs <> extra)
+        (htmlConcat [child tag [] render | (tag, Responsive child) <- zip labels children])
 
 -- | Shared rules for all responsive stages. A zero minimum track width
 -- prevents a long word or intrinsic image width from widening its column.

@@ -7,7 +7,7 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified StickyWM as WM
-import Webmonad.Contrib.Block (BlockSym (heading, paragraph), BuyTarget (..))
+import Webmonad.Contrib.Block (NavLink (..), BlockSym (heading, paragraph), BuyTarget (..))
 import Webmonad.Contrib.Content
 import Webmonad.Contrib.Html (renderHtml)
 import Webmonad.Contrib.Layout
@@ -24,6 +24,7 @@ main = do
   geometry
   validation
   responsive
+  publication
   partials
   projection
   putStrLn "webmonad-contrib tests passed"
@@ -132,6 +133,31 @@ responsive = do
   check "absolute stage" ("position:absolute;" `T.isInfixOf` absolute)
   same "narrow page width" [280, 320, 336]
     [pageContentWidth defaultTheme (WM.Viewport w 720) | w <- [280, 360, 400]]
+
+publication :: IO ()
+publication = do
+  let settings = defaultPublication {publicationPath="/journal",publicationStyle=Just "/assets/site.css"}
+      photo = ImageRef (Just "/assets/paper.jpg") "Paper" 1.4 280
+      cards = UpcomingClasses (Just "Events") Nothing [] [] []
+      headingBlock = ProseSection Nothing (Just "Journal") "An opening paragraph."
+      navigation = NavStrip [NavLink "Home" "/",NavLink "Notes" "/journal"] True
+      render mode body = renderHtml $
+        renderPublication settings mode defaultTheme "Journal" Nothing (navigation : body)
+      ordinary = render Preview [headingBlock,cards,Gallery Nothing [photo,photo]]
+      first = render Showcase [cards,headingBlock]
+  forM_ [ordinary,first] $ \html -> do
+    same "one page heading" 1 (T.count "<h1" html)
+    same "one current nav link" 1 (T.count "aria-current=\"page\"" html)
+    check "active stylesheet" ("href=\"/assets/site.css\"" `T.isInfixOf` html)
+    check "section hook" ("data-section=\"upcomingClasses\"" `T.isInfixOf` html)
+  check "first authored heading leads" ("<h1 class=\"sww-heading\">Journal" `T.isInfixOf` ordinary)
+  check "nested workshop heading" ("<h2>Events</h2>" `T.isInfixOf` ordinary)
+  check "workshops can lead" ("<h1>Events</h1>" `T.isInfixOf` first)
+  same "lead image priority" 1 (T.count "fetchpriority=\"high\"" ordinary)
+  same "remaining images deferred" 1 (T.count "loading=\"lazy\"" ordinary)
+  check "preview is inert" (not ("<script" `T.isInfixOf` ordinary))
+  check "showcase announces sample data" ("Sample dates and prices" `T.isInfixOf` first)
+  check "no tracker or recorder" (not ("/insights" `T.isInfixOf` first))
 
 site :: [PageSpec] -> [Partial] -> SiteSpec
 site = SiteSpec "Journal" "" Nothing defaultTheme [] Nothing

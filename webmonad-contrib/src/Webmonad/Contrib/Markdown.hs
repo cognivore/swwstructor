@@ -145,7 +145,7 @@ tokens allowLinks = scan
        in prefix $ case T.uncons rest of
             Nothing -> []
             Just ('\\', more) -> case T.uncons more of
-              Just (c, later) | c `T.elem` "\\[]*-+.()" -> Literal (T.singleton c) : scan later
+              Just (c, later) | c `T.elem` "\\[]*-+.() " -> Literal (T.singleton c) : scan later
               _ -> Literal "\\" : scan more
             Just ('*', _) ->
               let (run, later) = T.span (== '*') rest

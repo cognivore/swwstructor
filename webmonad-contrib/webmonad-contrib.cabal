@@ -35,6 +35,7 @@ library
     Webmonad.Contrib.Markdown
     Webmonad.Contrib.Block
     Webmonad.Contrib.Content
+    Webmonad.Contrib.Edit
     Webmonad.Contrib.Money
     Webmonad.Contrib.Partials
     Webmonad.Contrib.Projection
