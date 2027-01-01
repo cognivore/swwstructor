@@ -3,16 +3,27 @@ import {all, message, node, request} from "./dom"
 import type {FormModel} from "./document"
 import {target} from "./drafts"
 
-// Use the visible photo area after the figure's height limit and caption
-// have been laid out. The same photo can have several uses in a section.
-export function placementRatio(form:HTMLFormElement, input:HTMLInputElement) {
-  const doc = document.querySelector<HTMLIFrameElement>(".preview iframe")?.contentDocument
-  if (!doc) return
-  const index = all<HTMLInputElement>(".image-picker input",form).filter(f=>f.value===input.value).indexOf(input)
-  const photo = all<HTMLImageElement>("[data-current] .sww-photo img",doc)
-    .filter(img=>img.getAttribute("src")===input.value)[index]
-  const rect = photo?.parentElement?.getBoundingClientRect()
-  if (rect?.width && rect.height) return rect.width/rect.height
+// Match repeated uses in authoring order. Read all visible photo boxes
+// once per preview layout, never while typing, panning or zooming.
+export function watchPlacements(form:HTMLFormElement, update:(box:HTMLElement,ratio?:number)=>void) {
+  const frame = document.querySelector<HTMLIFrameElement>(".preview iframe")
+  if (!frame) return
+  function measure() {
+    const doc = frame?.contentDocument
+    if (!doc) return
+    const sizes = new Map<string,number[]>()
+    for (const img of all<HTMLImageElement>("[data-current] .sww-photo img",doc)) {
+      const src = img.getAttribute("src")!
+      const rect = img.parentElement!.getBoundingClientRect()
+      if (!sizes.has(src)) sizes.set(src,[])
+      sizes.get(src)!.push(rect.height ? rect.width/rect.height : 0)
+    }
+    for (const box of all(".image-picker",form)) {
+      update(box,sizes.get(box.querySelector("input")!.value)?.shift())
+    }
+  }
+  frame.addEventListener("load",measure)
+  new ResizeObserver(measure).observe(frame)
 }
 
 export function preview(model?:FormModel) {

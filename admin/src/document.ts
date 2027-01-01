@@ -2,6 +2,7 @@
 import * as Y from "yjs"
 import {all, button, type Field, inputs, message, node, request} from "./dom"
 import {mountWriter, rich, seedWriter, type Writer} from "./writer"
+import {photoFields,type PhotoSelection} from "./placement"
 
 const local = Symbol("author")
 const choice = (f: Field) => f instanceof HTMLSelectElement || f.type === "checkbox" ||
@@ -67,6 +68,7 @@ export class FormModel {
   readonly undo: Y.UndoManager
   private writers = new Map<Field,Writer>()
   private fields = new Map<Field,string>()
+  private images = new WeakMap<Field,{key:string,part:keyof PhotoSelection}>()
   private lists: FormList[] = []
 
   constructor(readonly form: HTMLFormElement) {
@@ -84,10 +86,38 @@ export class FormModel {
     this.refresh()
   }
 
+  // One command can change several fields. Keep all its changes together
+  // when syncing, and separate from any typing before or after it in Undo.
+  command(change:()=>void) {
+    this.undo.stopCapturing()
+    this.doc.transact(change,local)
+    this.undo.stopCapturing()
+  }
+
+  selectPhoto(src:HTMLInputElement, selection:PhotoSelection) {
+    const key = this.fields.get(src)
+    if (key) this.command(()=>this.doc.getMap<PhotoSelection>("placements").set(key,selection))
+  }
+
   bind(f: Field, key: string) {
     this.fields.set(f,key)
     if (f instanceof HTMLTextAreaElement && rich(f.name)) {
       this.writers.set(f,mountWriter(this.doc,key,f))
+      return
+    }
+    // Different photos are alternatives. Character-wise merging would
+    // splice two filenames or attach one photo's size to the other one.
+    // Keep the original seed order and fall back to the old fields until
+    // the first selection, so existing drafts and row IDs stay intact.
+    if (f instanceof HTMLInputElement && f.closest(".image-picker,.photo-size")) {
+      const {src,aspect,cap} = photoFields(f.closest("fieldset")!)
+      const part = f===src ? "src" : f===aspect ? "aspect" : "cap"
+      const source = key.slice(0,-part.length)+"src"
+      this.images.set(f,{key:source,part})
+      f.addEventListener("input",()=>{
+        this.doc.transact(()=>this.doc.getMap<PhotoSelection>("placements").set(source,
+          {src:src.value,aspect:aspect.value,cap:cap.value}),local)
+      })
       return
     }
     f.addEventListener("input", () => {
@@ -111,7 +141,10 @@ export class FormModel {
     for (const [f,key] of this.fields) {
       const writer = this.writers.get(f)
       if (writer) { writer.refresh(); continue }
-      const v = choice(f) ? choices(this.doc).get(key) ?? "" : this.doc.getText(key).toString()
+      const entry = this.images.get(f)
+      const selected = entry && this.doc.getMap<PhotoSelection>("placements").get(entry.key)
+      const v = selected && entry ? selected[entry.part] :
+        choice(f) ? choices(this.doc).get(key) ?? "" : this.doc.getText(key).toString()
       if (v === value(f)) continue
       if (f instanceof HTMLInputElement && f.type === "checkbox") f.checked = v === "on"
       else {
@@ -171,9 +204,7 @@ class FormList {
     remove.type = "button"
     remove.textContent = "Remove"
     remove.onclick = () => {
-      this.model.undo.stopCapturing()
-      this.model.doc.transact(() => this.ranks.delete(id),local)
-      this.model.undo.stopCapturing()
+      this.model.command(() => this.ranks.delete(id))
       this.addButton.focus({preventScroll:true})
     }
     const nav = node("div","list-order")
@@ -187,16 +218,14 @@ class FormList {
     const get = (at:number) => this.ranks.get(this.keys[at])
     const a = get(dest)!, b = get(dest+d) ?? a + d * 2
     const rank = (a+b)/2
-    this.model.undo.stopCapturing()
-    this.model.doc.transact(() => {
+    this.model.command(() => {
       if (rank === a || rank === b) {
         // Concurrent appends can share a rank. Rebalance without replacing
         // row contents or changing any field's CRDT identity.
         this.keys.forEach((k,j) => this.ranks.set(k,j))
         this.ranks.set(id,dest + d/2)
       } else this.ranks.set(id,rank)
-    },local)
-    this.model.undo.stopCapturing()
+    })
     this.items.get(id)?.scrollIntoView({block:"nearest"})
   }
 
@@ -205,8 +234,7 @@ class FormList {
   private add(data: Record<string,string>[]) {
     if (this.keys.length + data.length > 1000) throw new Error("A list can contain up to 1,000 items.")
     let rank = Math.max(-1,...this.ranks.values()), first = ""
-    this.model.undo.stopCapturing()
-    this.model.doc.transact(() => {
+    this.model.command(() => {
       for (const values of data) {
         const id = crypto.randomUUID()
         first ||= id
@@ -219,8 +247,7 @@ class FormList {
           seed(this.model.doc,f,rowKey(this.name,id,f))
         }
       }
-    },local)
-    this.model.undo.stopCapturing()
+    })
     const row = this.items.get(first)
     row?.scrollIntoView({block:"nearest"})
     row?.querySelector<HTMLElement>("input:not([type=hidden]),.ProseMirror")?.focus({preventScroll:true})

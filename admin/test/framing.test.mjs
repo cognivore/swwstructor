@@ -125,6 +125,9 @@ async function checkPhotos(page,path,frames) {
     const first = photos[0]
     assert.ok(width===818 ? first.width>380 : first.width<380)
     assert.equal(first.height,Math.min(380,first.width))
+    const second = photos[1]
+    assert.equal(second.clipHeight,Math.min(path==="/"?220:250, Math.round(second.width/(path==="/"?1.5:1))))
+    assert.ok(second.height>second.clipHeight,"the caption should take its own row below the photo")
   }
 }
 
@@ -152,7 +155,30 @@ async function checkEditor(t,engine) {
   await surface.waitFor()
   assert.match(await dialog.locator("#frame-scope").innerText(),/Home and Visit/)
   assert.equal(await save.isDisabled(),true)
-  await dialog.locator("select").selectOption("1")
+  const source = dialog.getByLabel("Preview source")
+  await button("Phone").waitFor()
+  // Home uses this URL twice, once via a shared block. Check both measured
+  // crops against the visitor page. The second use has a short height cap.
+  const home = source.locator("option").filter({hasText:/^Home/}).first()
+  await source.selectOption(await home.getAttribute("value"))
+  const referencePage = await ctx.newPage()
+  await referencePage.goto("/")
+  for (const i of [0,1]) {
+    const option = source.locator("option").filter({hasText:"Home · "+(i+1)+" of 2"})
+    await source.selectOption(await option.getAttribute("value"))
+    for (const [label,width] of [["Phone",390],["Tablet",818],["Desktop",1280]]) {
+      await referencePage.setViewportSize({width,height:820})
+      const ratio = node=>node.getBoundingClientRect().width/node.getBoundingClientRect().height
+      const expected = await referencePage.locator(".sww-photo").nth(i).evaluate(ratio)
+      await button(label).click()
+      assert.ok(Math.abs(await dialog.locator(".frame-mask").evaluate(ratio)-expected)<0.01,label+" "+i)
+      assert.ok(Math.abs(await button(label).locator(".photo-thumb").evaluate(ratio)-expected)<0.02)
+    }
+  }
+  await referencePage.close()
+  assert.equal(await page.locator("iframe.frame-measure").count(),0)
+  assert.equal(await save.isDisabled(),true)
+  await source.selectOption("1")
   await surface.tap({position:{x:24,y:31}})
   const beforeKey = await dialog.locator(".frame-point").evaluate(n=>parseFloat(n.style.left))
   assert.ok(beforeKey<30)
@@ -242,9 +268,15 @@ async function checkEditor(t,engine) {
   const reference = await clip.evaluate(c=>c.getBoundingClientRect().width/c.getBoundingClientRect().height)
   const sample = await button("Section").locator(".photo-thumb").evaluate(c=>c.getBoundingClientRect().width/c.getBoundingClientRect().height)
   assert.ok(Math.abs(reference-sample)<0.01)
+  assert.equal(await source.inputValue(),"section")
+  await source.selectOption({label:"Visit"})
+  await button("Tablet").waitFor()
+  await source.selectOption("section")
+  await button("Section").waitFor()
   await button("Cancel").click()
   await src.getByRole("button",{name:"Use photo ratio"}).click()
   assert.equal(await page.locator('[name="images-0-aspect"]').inputValue(),"0.625")
+  assert.equal(await page.locator('[name="images-0-cap"]').inputValue(),"1760")
   await src.getByRole("button",{name:"Adjust framing"}).click()
   await button("Fill frame").click()
   assert.equal(await button("Reset crop").isDisabled(),true)
@@ -261,16 +293,141 @@ async function checkEditor(t,engine) {
   assert.deepEqual(failures,[])
 }
 
-test("focus, fit, crop comparisons, conflict recovery and section preview",{timeout:55000},async t=>{
+async function checkPicker(t,engine) {
+  const {baseURL,password} = await showcase(t)
+  const ctx = await engine.newContext({baseURL,viewport:{width:390,height:844},hasTouch:true})
+  t.after(()=>ctx.close())
+  await ctx.route("**/*",r=>new URL(r.request().url()).origin===baseURL ? r.continue() : r.abort())
+  const post = {headers:{Origin:baseURL},maxRedirects:0}
+  assert.equal((await ctx.request.post("/admin/login",{...post,form:{password}})).status(),302)
+  const page = await ctx.newPage()
+  page.setDefaultTimeout(6000)
+  const errors = []
+  page.on("pageerror",e=>errors.push(e.message))
+  await page.goto("/admin/section?path=/&new=gallery")
+  const synced = page.locator(".save-status").filter({hasText:"Draft synced"})
+  const row = page.locator(".list-item").first()
+  const values = () => row.evaluate(box=>[...box.querySelectorAll("input")].map(i=>i.value))
+  const picker = page.getByRole("dialog",{name:"Choose an image"})
+  const button = name=>picker.getByRole("button",{name,exact:true})
+  const open = async mode=>{
+    await row.getByRole("button",{name:"Choose image"}).click()
+    await picker.locator(".picker-grid button").first().waitFor()
+    assert.equal(await button(mode).getAttribute("aria-pressed"),"true")
+    assert.equal(await picker.evaluate(d=>d.scrollWidth-d.clientWidth),0)
+  }
+  const caption = "Rolling the dough together in a small group"
+  await row.locator("[name=images-0-caption]").fill(caption)
+  await open("Match photo")
+  await picker.locator("input[type=file]").setInputFiles({
+    name:"wide.svg",mimeType:"image/svg+xml",buffer:Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300"><rect width="600" height="300"/></svg>')
+  })
+  await picker.waitFor({state:"detached"})
+  await synced.waitFor()
+  const landscape = await values()
+  assert.match(landscape[0],/^\/media\/wide-/)
+  assert.deepEqual(landscape.slice(1),[caption,"2","550"])
+
+  const uploaded = (await (await ctx.request.get(media)).json()).find(p=>p.url===landscape[0])
+  assert.equal((await ctx.request.post(media+"/frame",{...post,form:{
+    url:uploaded.url,revision:uploaded.revision,...cropped
+  }})).status(),200)
+
+  // Open the picker before the gallery thumbnail can supply dimensions.
+  const release = Promise.withResolvers()
+  await page.route("**/admin/editor/v1/media",async route=>{await release.promise; await route.continue()},{times:1})
+  await page.reload()
+  await synced.waitFor()
+  try { await open("Match photo") } finally { release.resolve() }
+  const zoomed = picker.getByRole("button",{name:/wide-.*svg/})
+  await zoomed.getByText("125% zoom").waitFor()
+  await page.waitForFunction(()=>document.querySelector(".picker-grid [aria-pressed=true] .photo-thumb")
+    ?.style.getPropertyValue("--aspect")==="2")
+  assert.equal(await zoomed.locator("img").evaluate(i=>i.style.transform),"scale(1.25)")
+  const portrait = button(name)
+  const fit = () => portrait.locator("img").evaluate(img=>img.style.objectFit)
+  assert.equal(await fit(),"contain")
+  await button("Keep frame").click()
+  assert.equal(await fit(),"cover")
+  const ratio = node=>node.getBoundingClientRect().width/node.getBoundingClientRect().height
+  assert.ok(Math.abs(await portrait.locator(".photo-thumb").evaluate(ratio)-2)<0.01)
+  await portrait.click()
+  assert.deepEqual(await values(),[shipped,caption,"2","550"])
+  await row.getByRole("button",{name:"Use photo ratio"}).waitFor()
+  await open("Keep frame")
+  await button("Cancel").click()
+  const undo = page.locator(".draft-undo").getByRole("button",{name:"Undo"})
+  await undo.click()
+  assert.deepEqual(await values(),landscape)
+  await open("Match photo")
+  const search = picker.getByRole("searchbox")
+  await search.fill(name)
+  await search.press("Enter")
+  await picker.waitFor({state:"detached"})
+  const matched = [shipped,caption,"0.625","1760"]
+  assert.deepEqual(await values(),matched)
+  await undo.click()
+  assert.deepEqual(await values(),landscape)
+  await page.locator(".draft-undo").getByRole("button",{name:"Redo"}).click()
+  assert.deepEqual(await values(),matched)
+  await synced.waitFor()
+
+  // A peer can change a setting while the dialog is open. No late result
+  // should replace that crop, even if the URL itself is unchanged.
+  await open("Match photo")
+  await row.locator("[name=images-0-cap]").evaluate(input=>{
+    input.value="180"
+    input.dispatchEvent(new Event("input",{bubbles:true}))
+  })
+  await picker.getByRole("button",{name:/wide-.*svg/}).click()
+  await picker.getByText(/changed while/).waitFor()
+  assert.deepEqual(await values(),[shipped,caption,"0.625","180"])
+  await button("Cancel").click()
+  // The ratio already matches. Only the old height limit is cutting it off.
+  await row.getByRole("button",{name:"Use photo ratio"}).click()
+  assert.deepEqual(await values(),matched)
+  await synced.waitFor()
+  // A late upload response must never change a cancelled placement.
+  const requested = Promise.withResolvers(), reply = Promise.withResolvers()
+  await page.route("**/admin/upload?json=1",async route=>{
+    requested.resolve()
+    await reply.promise
+    await route.fulfill({json:{saved:[uploaded.name],errors:[]}}).catch(()=>{})
+  },{times:1})
+  await open("Match photo")
+  await picker.locator("input[type=file]").setInputFiles({name:"late.svg",mimeType:"image/svg+xml",buffer:templateBytes})
+  await requested.promise
+  await button("Cancel").click()
+  reply.resolve()
+  await picker.waitFor({state:"detached"})
+  assert.deepEqual(await values(),matched)
+  const publication = page.waitForResponse(r=>r.request().method()==="POST" && new URL(r.url()).pathname==="/admin/section")
+  await page.locator('form[data-editor] button[value=save]').click()
+  assert.equal((await publication).status(),200)
+  await page.waitForURL(url=>url.pathname==="/admin/section" && url.searchParams.get("i")==="2")
+  await page.goto("/")
+  for (const width of [320,818,1400,390]) {
+    await page.setViewportSize({width,height:844})
+    const photo = page.locator(".sww-photo").last()
+    assert.ok(Math.abs(await photo.evaluate(ratio)-0.625)<0.002)
+    assert.equal(await photo.locator("img").getAttribute("alt"),caption)
+  }
+  assert.deepEqual(errors,[])
+}
+
+test("focus, fit, crop comparisons, conflict recovery and section preview",{timeout:100000},async t=>{
   const executablePath = process.env.CHROMIUM || execFileSync("which",["chromium"],{encoding:"utf8"}).trim()
   const browser = await chromium.launch({executablePath,args:["--disable-dev-shm-usage"]})
   t.after(()=>browser.close())
   await t.test("Chromium",s=>checkEditor(s,browser))
+  await t.test("Chromium · new photos and replacements",s=>checkPicker(s,browser))
   if (process.env.WEBKIT) {
     const {webkit} = createRequire(import.meta.url)(process.env.WEBKIT_PLAYWRIGHT || "playwright")
     const safari = await webkit.launch({executablePath:process.env.WEBKIT,timeout:10000})
     t.after(()=>safari.close())
     await t.test("WebKit",s=>checkEditor(s,safari))
+    await t.test("WebKit · new photos and replacements",s=>checkPicker(s,safari))
   }
 })
 

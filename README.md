@@ -88,6 +88,9 @@ the editing protocol, deployment options and an isolated rehearsal.
 ## Photos
 
 Upload images at `/admin/media` or choose an existing photo in the editor.
+Galleries can follow each photo's proportions or keep a custom frame.
+Use [Studio's framing controls](admin/README.md#frame-a-photo) to preview
+the crops on each page and share one focus point across the site.
 Optional browser compression fits supported images inside 2000 pixels,
 using WebP for transparency-capable formats. The server checks each image,
 limits it to 15 MiB, and stores it under `uploads/` by name and content hash.

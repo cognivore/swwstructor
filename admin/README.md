@@ -12,19 +12,40 @@ Open `/admin` to see upcoming classes, sales, the pages that make up the site, a
 
 ## Frame a photo
 
+### Choose the shape of one image in a draft
+
+Open **Choose image** in a gallery. **Match photo** sets the proportions
+and allows enough height for the widest column in the current theme. It is
+the default for a new gallery image and for a replacement when the current
+frame already fits. **Keep frame** previews the new photo in the existing
+shape. Studio starts there for custom crops, story images and product cards.
+Both choices respect a saved focus or zoom.
+
+You can upload a photo or search the library by filename or page. Check
+the caption after replacing a photo. **Undo** brings back the previous
+photo and size together, preserving independent caption edits.
+
+To repair an existing crop, choose **Use photo ratio**. If the photo fits
+at the current width but could reach its height limit on a larger screen,
+look under **Frame size**. Preview the draft and publish when ready.
+
+### Adjust a photo wherever it appears
+
 Find photos by filename or page in **Media**. Choose **Adjust framing** on
-a photo or beside its image field. Tap a subject or drag the focus point,
-then adjust zoom. Arrow keys move the point by one percent. Hold Shift for
-ten percent. Select a preview to see the visible area outlined on the
-original. The **Section** preview uses the current page preview's dimensions.
-**Show whole photo** keeps the full image visible with space around it as needed.
+a photo or beside its image field. Select a page to compare the published
+phone, tablet and desktop crops. If a page uses a photo twice, choose the
+occurrence in reading order. **This section** uses the current draft preview.
+Sample shapes are also available for trying other compositions.
+
+Select a preview to outline the visible area on the original. Tap a subject
+or drag the focus point, then adjust zoom. Arrow keys move the point by one
+percent. Hold Shift for ten percent. **Show whole photo** keeps the full
+image visible with space around it as needed.
 
 **Save framing** changes every use of the photo immediately. It leaves the
 file, captions and unfinished section drafts intact. If someone else saves
 first, compare the new crop before choosing **Use saved** or **Keep my edits**.
-**Version history** can restore the framing for a single photo. Use
-**Use photo ratio** in the section editor to match only the current
-figure's proportions. That change follows the usual draft and publish flow.
+**Version history** can restore the framing for a single photo.
 
 ## How drafts work
 

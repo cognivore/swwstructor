@@ -47,7 +47,7 @@ import Swwstructor.Content
   , Partial (partialName, partialSections)
   , Product (..)
   , SectionSpec (..)
-  , SiteSpec (sitePartials, sitePages)
+  , SiteSpec (sitePartials, sitePages, siteTheme)
   , SlotSpec (..)
   , Story (..)
   , imageRef
@@ -268,7 +268,8 @@ sectionFormPage site path i kind sec message =
          elAttr "div" [("class","edit-sidebar stack")] (
            maybe mempty (usedOn site) (partialPathName path)
            <> elAttr "form" [("method","post"),("action",url),("class","card edit-fields")
-                         ,("data-editor","section"),("data-path",path),("data-index",num i)] (
+                         ,("data-editor","section"),("data-path",path),("data-index",num i)
+                         ,("data-page-width",num (themeMaxWidth (siteTheme site)))] (
                hidden "revision" rev <> hidden "type" (sectionTagOf sec)
                <> sectionFields (availableBlocks site path) sec
                <> editActions (if kind == Nothing then "Publish changes" else "Publish section"))
@@ -498,9 +499,12 @@ imgFields pfx mimg = fieldset' "Figure" (imgInner (\f -> pfx <> "-" <> f) (fromM
 imgInner :: (Text -> Text) -> ImageRef -> Html
 imgInner k img =
   elAttr "div" [("class","image-picker")] (ipt "text" (k "src") "Image URL" (orEmpty (imgSrc img)))
-
     <> ipt "text" (k "caption") "Caption" (imgCaption img)
-    <> elAttr "div" [("class", "row")] (ipt "number" (k "aspect") "Aspect (w/h)" (numT (imgAspect img)) <> ipt "number" (k "cap") "Max height (px)" (numT (imgCap img)))
+    <> elAttr "details" [("class","photo-size")] (
+         el "summary" (esc "Frame size")
+         <> elAttr "div" [("class", "row")] (
+              ipt "number" (k "aspect") "Width ÷ height" (numT (imgAspect img))
+              <> ipt "number" (k "cap") "Max height (px)" (numT (imgCap img))))
 
 ctaFields :: Text -> Maybe Cta -> Html
 ctaFields pfx mcta =

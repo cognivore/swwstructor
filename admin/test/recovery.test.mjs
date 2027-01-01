@@ -100,6 +100,60 @@ test("writing through interruptions", {timeout:60000},async t => {
   const browser = await chromium.launch({executablePath,headless:true,args:["--disable-dev-shm-usage"]})
   t.after(()=>browser.close())
 
+  await t.test("offline photo replacements converge as a unit and accept existing drafts",async t=>{
+    const page = await browser.newPage()
+    t.after(()=>page.close())
+    await page.setContent(`<form><fieldset>
+      <div class="image-picker"><input name="img-src" value="/assets/start.jpg"></div>
+      <input name="img-caption" value="A photo">
+      <details class="photo-size"><input type="number" name="img-aspect" value="1.5">
+        <input type="number" name="img-cap" value="360"></details>
+    </fieldset></form>`)
+    await page.addScriptTag({content:await bundle(`
+      import * as Y from "yjs"
+      import {FormModel,createDocument,patchText} from "./document"
+      window.drafts = {Y,FormModel,createDocument,patchText}
+    `,"iife")})
+    const [legacy,undo,redo,a,b] = await page.evaluate(()=>{
+      const {Y,FormModel,createDocument,patchText} = window.drafts
+      const template = document.querySelector("form")
+      // The previous Studio stored src as collaborative text and the
+      // two numeric choices separately.
+      const old = createDocument(template)
+      patchText(old.getText("img-src"),"/assets/earlier.jpg")
+      old.getMap("choices").set("img-cap","520")
+      function author() {
+        const model = new FormModel(template.cloneNode(true))
+        model.doc.on("update",()=>model.refresh())
+        Y.applyUpdate(model.doc,Y.encodeStateAsUpdate(old))
+        return model
+      }
+      const one = author(), two = author()
+      const values = model=>[...model.params().values()]
+      const choose = (model,src,aspect,cap) => model.selectPhoto(model.form.elements["img-src"],{src,aspect,cap})
+      const legacy = values(one)
+      const caption = one.form.elements["img-caption"]
+      caption.value = "A photo from class"
+      caption.dispatchEvent(new Event("input",{bubbles:true}))
+      choose(one,"/assets/portrait.jpg","0.625","1760")
+      one.undo.undo()
+      const undo = values(one)
+      one.undo.redo()
+      const redo = values(one)
+      choose(two,"/assets/wide.jpg","2","550")
+      const fromOne = Y.encodeStateAsUpdate(one.doc)
+      const fromTwo = Y.encodeStateAsUpdate(two.doc)
+      Y.applyUpdate(one.doc,fromTwo)
+      Y.applyUpdate(two.doc,fromOne)
+      return [legacy,undo,redo,values(one),values(two)]
+    })
+    assert.deepEqual(legacy,["/assets/earlier.jpg","A photo","1.5","520"])
+    assert.deepEqual(undo,["/assets/earlier.jpg","A photo from class","1.5","520"])
+    assert.deepEqual(redo,["/assets/portrait.jpg","A photo from class","0.625","1760"])
+    assert.deepEqual(a,b)
+    assert.deepEqual(a,a[0]===redo[0] ? redo : ["/assets/wide.jpg","A photo from class","2","550"])
+  })
+
   await t.test("source and formatted views share per-field undo and preserve original spelling",async t => {
     const {page} = await editor(t,browser,script)
     const body = page.locator("[name=body]"), intro = page.locator("[name=dek]")

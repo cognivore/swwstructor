@@ -1,5 +1,6 @@
 // AI-assisted TypeScript, model GPT-6, reasoning effort unavailable.
 import {button, message, node, request, StudioError} from "./dom"
+import {cropPreview,type Shape} from "./crop-preview"
 import type {PhotoFrame as Frame} from "../../ts/src/content"
 
 export type Photo = {
@@ -22,13 +23,14 @@ export function positionPhoto(img:HTMLImageElement, f:Frame) {
   img.style.transform = whole || f.zoom===100 ? "none" : "scale("+f.zoom/100+")"
 }
 
-export function thumbnail(photo:Photo) {
+export function thumbnail(photo:Photo, view:"framed"|"original"="framed") {
   const box = node("span","photo-thumb")
   const img = node("img")
   img.alt = ""
   img.loading = "lazy"
   img.src = photo.url
-  positionPhoto(img,photo.frame)
+  if (view==="original") img.style.objectFit = "contain"
+  else positionPhoto(img,photo.frame)
   box.append(img)
   return box
 }
@@ -203,11 +205,8 @@ export function adjust(photo:Photo, saved:(next:Photo)=>void, aspect?:number) {
   const previews = node("div","frame-previews")
   previews.setAttribute("role","group")
   previews.setAttribute("aria-label","Preview crop shapes")
-  const shapes = [{label:"Wide",ratio:16/9},{label:"Square",ratio:1},{label:"Portrait",ratio:4/5}]
-  const siteRatio = aspect && aspect>0 ? aspect : photo.ratios[0]
-  if (siteRatio) shapes.unshift({label:aspect ? "Section" : "Site",ratio:siteRatio})
-  let selected = shapes[0]
-  const samples = shapes.map(shape=>{
+  let selected:Shape|undefined
+  const sampleFor = (shape:Shape)=>{
     const pick = button("",()=>{selected=shape;draw()})
     const photoBox = thumbnail(photo)
     const sample = photoBox.querySelector("img")!
@@ -215,28 +214,16 @@ export function adjust(photo:Photo, saved:(next:Photo)=>void, aspect?:number) {
     photoBox.style.setProperty("--aspect",String(shape.ratio))
     pick.append(photoBox,node("span","",shape.label))
     previews.append(pick)
-    return {shape,pick,sample,photoBox}
-  })
-  const sampleHeading = node("div","frame-preview-title")
-  sampleHeading.append(node("h3","","Preview only"))
-  if (!aspect && photo.ratios.length>1) {
-    const select = node("select")
-    select.setAttribute("aria-label","Site shape to preview")
-    for (const ratio of photo.ratios) {
-      const option = node("option","","Site · "+Number(ratio.toFixed(3))+" ∶ 1")
-      option.value = String(ratio)
-      select.append(option)
-    }
-    select.onchange = () => {
-      const first = samples[0]
-      first.shape.ratio = Number(select.value)
-      first.photoBox.style.setProperty("--aspect",select.value)
-      selected = first.shape
-      draw()
-    }
-    sampleHeading.append(select)
+    return {shape,pick,sample}
   }
-  controls.append(modes,zoom.row,sampleHeading,previews,fine)
+  let samples:ReturnType<typeof sampleFor>[] = []
+  const comparison = cropPreview(photo.url,photo.pages,destinations(photo),photo.ratios,aspect,shapes=>{
+    previews.replaceChildren()
+    samples = shapes.map(sampleFor)
+    selected = shapes[0]
+    draw()
+  })
+  controls.append(modes,zoom.row,comparison.heading,comparison.status,previews,fine)
   if (photo.pages.length>2) {
     const uses = node("details","frame-fine")
     uses.append(node("summary","",usage(photo)),node("p","hint",destinations(photo).join(" · ")))
@@ -287,10 +274,11 @@ export function adjust(photo:Photo, saved:(next:Photo)=>void, aspect?:number) {
     if (tip.textContent!==hint) tip.textContent = hint
     surface.disabled = !sourceRatio || whole
     surface.setAttribute("aria-label","Focus "+frame.x+"% from left, "+frame.y+"% from top. Press Enter to center.")
-    dot.hidden = mask.hidden = !sourceRatio || whole
+    dot.hidden = !sourceRatio || whole
+    mask.hidden = dot.hidden || !selected
     dot.style.left = frame.x+"%"
     dot.style.top = frame.y+"%"
-    if (sourceRatio && !whole) outline(mask,frame,sourceRatio,selected.ratio)
+    if (sourceRatio && !whole && selected) outline(mask,frame,sourceRatio,selected.ratio)
     zoom.update(whole ? 100 : frame.zoom,whole)
     x.update(frame.x,whole)
     y.update(frame.y,whole)
@@ -383,6 +371,7 @@ export function adjust(photo:Photo, saved:(next:Photo)=>void, aspect?:number) {
   document.addEventListener("visibilitychange",onBackground)
   window.addEventListener("beforeunload",leave)
   dialog.onclose = () => {
+    comparison.close()
     recovery(photo).store()
     document.removeEventListener("visibilitychange",onBackground)
     window.removeEventListener("beforeunload",leave)
@@ -391,6 +380,7 @@ export function adjust(photo:Photo, saved:(next:Photo)=>void, aspect?:number) {
   draw()
   document.body.append(dialog)
   dialog.showModal()
+  comparison.start()
   ;(frame.fit==="cover" ? fill : fit).focus({preventScroll:true})
   img.src = photo.url
 }

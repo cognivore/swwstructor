@@ -62,7 +62,10 @@ responsiveCss =
     , ".sww-stage[data-responsive] [data-sticky]{position:relative;}"
     -- A percentage-height child of an aspect-ratio box can resolve against
     -- the uncapped height in WebKit. The track uses the actual capped size.
-    , ".sww-stage[data-responsive] .sww-win-figure{display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr);}"
+    , ".sww-stage[data-responsive] .sww-win-figure,[data-section=gallery] .sww-photo{"
+    , "display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr);}"
+    , "[data-sww-figure],[data-section=gallery] .sww-photo{width:100%;min-height:0;contain:size;overflow:hidden;"
+    , "aspect-ratio:var(--sww-aspect-ratio);max-height:var(--sww-max-height);}"
     , ".sww-stage[data-responsive] .sww-win-figure .sww-figure{min-height:0;}"
     -- WebKit can reuse the old auto track after a change of width, even
     -- though the image itself has resized. Re-measure the intrinsic rows.
@@ -72,18 +75,21 @@ responsiveCss =
     -- Gallery rows depend on available room. State both sides explicitly
     -- so shrinking a desktop viewport or an embed resets its old columns.
     , ".sww-stage[data-responsive] [data-section=gallery]{container:sww-gallery / inline-size;}"
+    -- Use the whole weighted column for the photo. The caption can then
+    -- wrap below it without changing the crop. Empty figures keep their box.
+    , "[data-section=gallery] [data-sww-figure]:has(.sww-photo){padding:0;contain:none;aspect-ratio:auto;max-height:none;}"
+    , "[data-section=gallery] .sww-figure-img{height:auto;display:flex;flex-direction:column;}"
     , "@container sww-gallery (width < 34rem){[data-section=gallery] .sww-split{grid-template-columns:minmax(0,1fr);column-gap:0;}}"
     , "@container sww-gallery (width >= 34rem){.sww-split{grid-template-columns:var(--sww-tracks);column-gap:var(--sww-gutter);}}"
     ]
 
--- | Express the engine's capped aspect crop in CSS. Other windows use the
--- browser's real height, just as a measured 'StickyWM.Ctx' overrides their
--- analytic estimate. Size containment prevents a portrait image escaping.
+-- | Supply the engine's aspect and height limit to 'responsiveCss'.
+-- Inheritable dimensions let the photo itself own the crop in a gallery.
 figureStyle :: Win -> [(Text, Text)]
 figureStyle w = case wSpec w of
   MFigure aspect cap ->
-    [ ("style", "width:100%;min-height:0;contain:size;overflow:hidden;aspect-ratio:"
-                 <> number aspect <> ";max-height:" <> px cap <> ";")
+    [ ("data-sww-figure", "")
+    , ("style", "--sww-aspect-ratio:" <> number aspect <> ";--sww-max-height:" <> px cap <> ";")
     ]
   _ -> []
 

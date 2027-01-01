@@ -74,10 +74,12 @@ focus point and zoom independent of each figure's shape.
 
 For a mixed gallery, set each figure's aspect to its original width divided
 by its height. The gallery uses these ratios as column weights in
-`weightedGrid`, so neighbours have equal heights until a height limit
-applies. On the web, gallery rows can sit side by side at 34rem of available
-space, even while text columns are stacked. The photo adapts to the final
-box using CSS. No resize events or extra image files are needed.
+`weightedGrid`, so neighbouring photos have equal heights until a height
+limit applies. In a responsive gallery the aspect ratio and height limit
+apply to the photo itself. Captions wrap underneath without changing the
+crop. Gallery columns sit side by side at 34rem of available space, even
+while text columns are stacked. CSS handles resizing without extra image
+files or resize events.
 
 ```json
 {

@@ -134,12 +134,13 @@ responsive = do
   same "local pins target their own copy" [["a-text"], ["b-text"]]
     [WM.wRefs w | w <- WM.leaves (secLayout section), WM.wSticky w /= Nothing]
   forM_ ["data-responsive=\"grid\"", "data-sticky-refs=\"b-text\"", "data-sticky-offset=\"8.75\"", "Salt &amp; pepper",
-         "minmax(0,1.5fr) minmax(0,0.5fr)", "aspect-ratio:1.5", "max-height:240.0px",
+         "minmax(0,1.5fr) minmax(0,0.5fr)", "--sww-aspect-ratio:1.5", "--sww-max-height:240.0px",
          T.pack (show WM.breakpointPx) <> "px", responsiveCss] $ \fragment ->
     check ("missing responsive markup " <> T.unpack fragment) (fragment `T.isInfixOf` preview)
   check "script-free preview" (not ("<script" `T.isInfixOf` preview))
   check "public sticky client" ("ResizeObserver" `T.isInfixOf` full wide)
   check "absolute stage" ("position:absolute;" `T.isInfixOf` absolute)
+  check "native placement keeps the solved dimensions" (not ("data-sww-figure" `T.isInfixOf` absolute))
   same "narrow page width" [280, 320, 336]
     [pageContentWidth defaultTheme (WM.Viewport w 720) | w <- [280, 360, 400]]
 
@@ -164,6 +165,10 @@ publication = do
   check "workshops can lead" ("<h1>Events</h1>" `T.isInfixOf` first)
   same "lead image priority" 1 (T.count "fetchpriority=\"high\"" ordinary)
   same "remaining images deferred" 1 (T.count "loading=\"lazy\"" ordinary)
+  same "each gallery photo inherits its own frame" 2
+    (T.count "data-sww-figure=\"\" style=\"--sww-aspect-ratio:1.4;--sww-max-height:280.0px;" ordinary)
+  same "captions stay outside the crop" 2
+    (T.count "</div><span class=\"sww-figcap\">Paper</span>" ordinary)
   check "preview is inert" (not ("<script" `T.isInfixOf` ordinary))
   check "showcase announces sample data" ("Sample dates and prices" `T.isInfixOf` first)
   check "no tracker or recorder" (not ("/insights" `T.isInfixOf` first))
