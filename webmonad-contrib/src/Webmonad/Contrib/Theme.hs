@@ -188,7 +188,7 @@ themeCss th =
         , "}"
         , "*{box-sizing:border-box;}"
         , "html,body{margin:0;padding:0;}"
-        , "html{scroll-behavior:smooth;scroll-padding-top:16px;}"
+        , "html{scroll-behavior:smooth;scroll-padding-top:calc(16px + var(--sww-nav-height,0px));}"
         , "body{background:var(--sww-bg);color:var(--sww-fg);font-family:var(--sww-body);"
         , "  -webkit-font-smoothing:antialiased;line-height:var(--sww-line);}"
         , "main{display:block;padding:20px 0 72px;}"
@@ -196,6 +196,10 @@ themeCss th =
         , ".sww-win[data-pinned]{z-index:40;background:var(--sww-bg);}"
         , ".sww-win-nav[data-pinned]{z-index:50;border-bottom:1px solid var(--sww-border);box-shadow:0 2px 10px rgba(0,0,0,.05);}"
         , ".sww-win-mast[data-pinned]{z-index:50;}"
+        -- The section is a row of the page grid. Its child is confined to
+        -- that one row, so only the section can stick for the whole page.
+        , ".sww-stage[data-responsive]>.sww-stack>[data-section=navStrip]:has(>.sww-win-nav[data-sticky]){"
+        , "  position:sticky;top:0;z-index:50;background:var(--sww-bg);}"
         -- headings
         , ".sww-heading{font-family:var(--sww-display);font-weight:700;letter-spacing:-.01em;"
         , "  margin:0 0 .28em;line-height:1.08;color:var(--sww-fg);}"

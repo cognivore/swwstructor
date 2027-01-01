@@ -1,13 +1,43 @@
-// StickyWM.Sticky.stickyStep, applied to precomputed DOM anchors. CSS Grid
-// always owns each window's original space, including while it is translated.
+// The page grid pins navigation natively. Only windows with a separate
+// release boundary need StickyWM.Sticky.stickyStep and cached DOM anchors.
 (() => {
   const stage = document.querySelector(".sww-stage[data-responsive]");
   if (!stage) return;
+  const bars = [];
+  const bounded = [];
+  for (const el of stage.querySelectorAll("[data-sticky]")) {
+    const row = el.parentElement;
+    // Test the applied rule so older browsers and custom layouts can fall
+    // back to the bounded algorithm. Never translate a native sticky row.
+    if (row?.dataset.section === "navStrip" && getComputedStyle(row).position === "sticky") {
+      bars.push(row);
+    } else {
+      bounded.push(el);
+    }
+  }
+  if (bars.length) {
+    // Reserve the actual (possibly wrapped) height for anchors and focus.
+    // This changes scroll padding only, never the position of the bar.
+    const reserve = () => {
+      const height = Math.max(...bars.map(row => row.offsetHeight));
+      document.documentElement.style.setProperty("--sww-nav-height", height + "px");
+    };
+    if (window.ResizeObserver) {
+      const observer = new ResizeObserver(reserve);
+      bars.forEach(row => observer.observe(row));
+    } else {
+      window.addEventListener("resize", reserve);
+      if (document.fonts) document.fonts.ready.then(reserve);
+    }
+    reserve();
+  }
+  if (!bounded.length) return;
+
   const gap = Number(stage.dataset.stickyGap);
   const windows = new Map(
     Array.from(stage.querySelectorAll("[data-win]"), el => [el.dataset.win, el])
   );
-  const pins = Array.from(stage.querySelectorAll("[data-sticky]"), el => ({
+  const pins = bounded.map(el => ({
     el,
     offset: Number(el.dataset.stickyOffset),
     refs: el.dataset.stickyRefs.split(/\s+/).map(id => windows.get(id)).filter(Boolean),

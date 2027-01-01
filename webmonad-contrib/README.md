@@ -77,6 +77,13 @@ has a stable `data-section` attribute. Style `[data-section="hero"]` or
 leading title and gives the first photo fetch priority after expanding
 shared content.
 
+With `NavStrip links True`, the navigation row scrolls with the masthead
+until it reaches the top of the viewport. The browser then holds that row
+in place, including in a script-free preview. Keep the page stack free of
+intermediate scroll containers. The client measures the menu height for
+focus and anchor scrolling and leaves positioning to CSS. Custom pins
+with a release boundary still follow their referenced windows.
+
 `Public` enables the interactive clients and any host-supplied analytics.
 `Preview` is script-free for a sandboxed editor. `Showcase` uses a
 browser-only review dialog and omits analytics. The host must still reject

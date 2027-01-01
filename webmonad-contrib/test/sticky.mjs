@@ -22,6 +22,8 @@ function box(id, top, height) {
 const title = box("title", 25, 40);
 const text = box("text", 80, 460);
 const image = box("image", 80, 200);
+// A custom layout or a browser without the native row rule must still pin.
+title.parentElement = {dataset: {section: "navStrip"}};
 Object.assign(title.dataset, {sticky: "1", stickyOffset: "10", stickyRefs: "text image"});
 const stage = {
   dataset: {stickyGap: "80"},
@@ -43,6 +45,7 @@ const window = {
 };
 runInNewContext(script, {
   window, ResizeObserver,
+  getComputedStyle: () => ({position: "static"}),
   document: {querySelector: selector => selector === ".sww-stage[data-responsive]" ? stage : null},
   requestAnimationFrame: callback => frames.push(callback),
 });
@@ -88,4 +91,35 @@ image.top = text.top = 0;
 image.height = text.height = 20;
 measure();
 position(0, false);
+
+// A page with only a native menu needs no frame clock or scroll listeners.
+// A font change or wrapping onto a second line changes the focus clearance.
+const row = {dataset: {section: "navStrip"}, offsetHeight: 46};
+const menu = {parentElement: row, dataset: {sticky: "1"}, style: {}};
+const reserved = {};
+const navStage = {
+  querySelectorAll(selector) {
+    assert.equal(selector, "[data-sticky]", "no page-wide window index for a native menu");
+    return [menu];
+  },
+};
+observed.clear();
+runInNewContext(script, {
+  window: {ResizeObserver, scrollY: 400, addEventListener: () => assert.fail("unexpected listener")},
+  ResizeObserver,
+  getComputedStyle: el => {
+    assert.equal(el, row);
+    return {position: "sticky"};
+  },
+  document: {
+    querySelector: () => navStage,
+    documentElement: {style: {setProperty(key, val) { reserved[key] = val; }}},
+  },
+});
+assert.deepEqual(observed, new Set([row]));
+assert.equal(reserved["--sww-nav-height"], "46px");
+row.offsetHeight = 92;
+measure();
+assert.equal(reserved["--sww-nav-height"], "92px");
+assert.deepEqual(menu.style, {});
 console.log("Sticky client tests passed");
