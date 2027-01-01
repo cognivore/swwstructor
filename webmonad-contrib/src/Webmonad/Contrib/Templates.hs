@@ -35,7 +35,7 @@ import Webmonad.Contrib.Content
   , SectionSpec (..), SiteSpec, Story (..)
   )
 import Webmonad.Contrib.Layout
-  ( Layout, LayoutError, beside, document, entries, grid, mapWindows
+  ( Layout, LayoutError, beside, document, entries, grid, weightedGrid, mapWindows
   , namespace, payloads, pinTo, prepare, stack, window
   )
 import Webmonad.Contrib.Partials
@@ -125,7 +125,8 @@ sectionLayout index spec = namespace prefix $ case spec of
           _ -> grid 4 28 parts
      in stack (optional titlePart title <> [body])
   Gallery title imgs ->
-    stack (optional titlePart title <> [grid 4 20 (indexed "g" (image id) imgs)])
+    let pictures = zip (map imageAspect imgs) (indexed "g" (image id) imgs)
+     in stack (optional titlePart title <> [weightedGrid 4 20 pictures])
   CtaBand title body cta ->
     stack (titlePart title : optional bodyPart body <> optional (ctaPart 48) cta)
   Contact title body email ->
@@ -169,11 +170,15 @@ lead title intro = optional titlePart title <> optional (\t -> copy "intro" t (s
 notice :: Text -> Layout Block
 notice = window (prose "body" 120) . paragraph
 
+imageAspect :: ImageRef -> Double
+imageAspect ir
+  | imgAspect ir > 0 && not (isInfinite (imgAspect ir)) = imgAspect ir
+  | otherwise = 1.5
+
 image :: (Win -> Win) -> String -> ImageRef -> Layout Block
 image modify key ir =
-  let aspect = if imgAspect ir > 0 && not (isInfinite (imgAspect ir)) then imgAspect ir else 1.5
-      cap = if imgCap ir >= 0 && not (isInfinite (imgCap ir)) then imgCap ir else 360
-   in window (modify (figure key aspect cap)) (figureBox (imgCaption ir) (imgSrc ir))
+  let cap = if imgCap ir >= 0 && not (isInfinite (imgCap ir)) then imgCap ir else 360
+   in window (modify (figure key (imageAspect ir) cap)) (figureBox (imgCaption ir) (imgSrc ir))
 
 -- | A story in reading order. Use 'namespace' for each occurrence when
 -- composing several stories into your own page.

@@ -10,6 +10,22 @@ Open `/admin` to see upcoming classes, sales, the pages that make up the site, a
 4. Review the merged draft before publishing. Changes from another tab can require a second review. Publishing a shared block updates every use. **Make reusable** can link exact copies or create a new block from one section.
 5. Open **Version history** to compare previous content and restore a page, block or site. Reread the current version after a conflict. A restore respects occupied class dates.
 
+## Frame a photo
+
+Find photos by filename or page in **Media**. Choose **Adjust framing** on
+a photo or beside its image field. Tap a subject or drag the focus point,
+then adjust zoom. Arrow keys move the point by one percent. Hold Shift for
+ten percent. Select a preview to see the visible area outlined on the
+original. The **Section** preview uses the current page preview's dimensions.
+**Show whole photo** keeps the full image visible with space around it as needed.
+
+**Save framing** changes every use of the photo immediately. It leaves the
+file, captions and unfinished section drafts intact. If someone else saves
+first, compare the new crop before choosing **Use saved** or **Keep my edits**.
+**Version history** can restore the framing for a single photo. Use
+**Use photo ratio** in the section editor to match only the current
+figure's proportions. That change follows the usual draft and publish flow.
+
 ## How drafts work
 
 The rich editor binds ProseMirror to Yjs. Other fields and repeatable rows share the document. A deterministic seed lets two offline tabs start with the same content. Local journals have independent keys per client and generation. Tabs exchange changes through BroadcastChannel. The authenticated server reconciles clients through conditional reads and version-checked writes. Yjs merges the changes in the browser.
@@ -53,3 +69,7 @@ Use only synthetic `price_preview_` identifiers. Review dialogs stay in the brow
 Run `npm ci` and `npm run build` in this directory. Check in the generated `editor.js` and `NOTICE.txt`. The Haskell build embeds those assets, CSS, scripts and the local Studio font, so it needs no npm install or asset server. The separate `ts/` package is a client for the native layout API.
 
 Run `SWW_SERVER="$PWD/../result/bin/swwstructor-server" npm test` after building the repository's server. Tests create disposable sites with temporary credentials and use a local Chromium executable. Linux socket activation coverage uses `systemd-socket-activate` when available.
+
+Set `WEBKIT` to a Playwright WebKit launcher to run the framing tests on
+that engine as well. If it requires a different Playwright release, point
+`WEBKIT_PLAYWRIGHT` at the matching package directory.

@@ -60,8 +60,20 @@ responsiveCss =
     , "align-items:start;align-content:start;min-width:0;row-gap:" <> px gap <> ";}"
     , ".sww-stack>.sww-win,.sww-split>.sww-win{min-width:0;overflow-wrap:anywhere;}"
     , ".sww-stage[data-responsive] [data-sticky]{position:relative;}"
+    -- A percentage-height child of an aspect-ratio box can resolve against
+    -- the uncapped height in WebKit. The track uses the actual capped size.
+    , ".sww-stage[data-responsive] .sww-win-figure{display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr);}"
+    , ".sww-stage[data-responsive] .sww-win-figure .sww-figure{min-height:0;}"
+    -- WebKit can reuse the old auto track after a change of width, even
+    -- though the image itself has resized. Re-measure the intrinsic rows.
+    , ":is(.sww-stack,.sww-split):has(>.sww-win-figure){grid-auto-rows:max-content;}"
     , "@media (min-width:" <> px breakpointPx <> "){"
     , ".sww-split{grid-template-columns:var(--sww-tracks);column-gap:var(--sww-gutter);}}"
+    -- Gallery rows depend on available room. State both sides explicitly
+    -- so shrinking a desktop viewport or an embed resets its old columns.
+    , ".sww-stage[data-responsive] [data-section=gallery]{container:sww-gallery / inline-size;}"
+    , "@container sww-gallery (width < 34rem){[data-section=gallery] .sww-split{grid-template-columns:minmax(0,1fr);column-gap:0;}}"
+    , "@container sww-gallery (width >= 34rem){.sww-split{grid-template-columns:var(--sww-tracks);column-gap:var(--sww-gutter);}}"
     ]
 
 -- | Express the engine's capped aspect crop in CSS. Other windows use the

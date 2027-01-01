@@ -21,8 +21,9 @@ const form = document.querySelector<HTMLFormElement>("form[data-editor]")
 if (form) {
   try {
     const model = new FormModel(form)
-    imageFields(form)
-    connect(model, preview(model))
+    const update = preview(model)
+    connect(model, update)
+    imageFields(model, update)
   } catch (error) {
     const note = node("div","flash error","Draft tools could not start. Reload before editing to check for newer work.")
     note.setAttribute("role","alert")

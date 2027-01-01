@@ -88,6 +88,7 @@ import Swwstructor.Content
   , PageSpec (pagePath, pageTitle)
   , SectionSpec (Contact, ScheduleClass, UpcomingClasses)
   , SiteSpec (siteDescription, siteFooter, sitePages, siteTheme)
+  , siteFrames
   , SlotSpec (slotArea, slotDate, slotDescription, slotEnd, slotStart)
   , allSectionsOf
   , redeemPage
@@ -202,7 +203,7 @@ import Swwstructor.Server.DirectStripe
   )
 import Swwstructor.Server.DirectBooking
   ( DirectBooking (..), CheckoutProgress (..), resumeCheckout, confirmPayment, applySession )
-import Swwstructor.Site (Analytics, messagePage, renderStageWith, simplePage)
+import Swwstructor.Site (Analytics, messagePage, renderStageWithFrames, simplePage)
 import qualified Swwstructor.Site as Site
 import Swwstructor.Server.Insights (Rejection (ForeignOrigin), parseBeacon, siteRoutes, summarise)
 import Swwstructor.Server.InsightsStore (Ingest (..), InsightsStore, Refusal (..), loadDays, noteRefusal, recordSummary, refusalCounts)
@@ -254,6 +255,7 @@ showcaseOnly app req respond
       "venues" -> action `elem` ["save","delete"]
       _ -> False
     local ["admin","editor","v1",action] = action `elem` ["preview","generate"]
+    local ["admin","editor","v1","media","frame"] = True
     local ["admin","editor","v1","drafts",_] = True
     local ["admin","editor","v1","drafts",_,"archive"] = True
     local _ = False
@@ -571,7 +573,7 @@ servePage publication env path = do
   case publicPage site path of
     -- resolvedSection applies the template engine: header + body (includes
     -- expanded) + footer.
-    Just pg -> htmlOf (Site.renderPublication
+    Just pg -> htmlOf (Site.renderPublicationWithFrames (siteFrames site)
         publication {Site.publicationPath = path, Site.publicationDescription = Just (siteDescription site)}
         mode (siteTheme site) (pageTitle pg) (siteFooter site) (resolvePage site pg))
     Nothing -> do
@@ -582,7 +584,7 @@ serveStage :: AppEnv -> Text -> Double -> Map String Double -> ActionM ()
 serveStage env path width overrides = do
   site <- currentSiteResolved env
   case publicPage site path of
-    Just pg -> htmlOf (renderStageWith (siteTheme site) overrides (resolvedSection site pg) (Viewport width 900))
+    Just pg -> htmlOf (renderStageWithFrames (siteFrames site) (siteTheme site) overrides (resolvedSection site pg) (Viewport width 900))
     Nothing -> status status404 >> text "no such page"
 
 -- ---------------------------------------------------------------------------

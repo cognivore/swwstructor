@@ -3,9 +3,11 @@
 -- | Validate editor envelopes before the backwards-compatible form parsers.
 -- A truncated list must never silently become a request to clear the list.
 module Swwstructor.Server.Admin.Input
-  ( applyFields, source, validName, newPath, validateChange, require, listAction, generateAvailability ) where
+  ( applyFields, source, validName, newPath, validateChange, require, listAction, generateAvailability
+  , frameFields ) where
 
 import Control.Monad (forM_, unless)
+import Data.Bifunctor (first)
 import Data.Char (isAscii, isAlphaNum, isControl, isDigit)
 import Data.List (nub, (\\))
 import qualified Data.Map.Strict as M
@@ -29,6 +31,28 @@ type Checked a = Either EditError a
 
 require :: Bool -> Text -> Checked ()
 require ok reason = unless ok (Left (InvalidEdit reason))
+
+frameFields :: Fields -> Checked (Text, Text, PhotoFrame)
+frameFields ps = do
+  require (length ps == 6 && all (\key -> M.member key values) ["url","revision","x","y","zoom","fit"])
+    "Incomplete or duplicate photo settings. Reopen this photo and try again."
+  require (validFrameUrl (value "url")) "Choose a photo in the library."
+  require (not (T.null (value "revision"))) "Reopen this photo to get its latest settings."
+  x <- percent "x"
+  y <- percent "y"
+  zoom <- percent "zoom"
+  whole <- case value "fit" of
+    "cover" -> Right False
+    "contain" -> Right True
+    _ -> Left (InvalidEdit "Choose cover or contain for this photo.")
+  frame <- first (InvalidEdit . T.pack) (photoFrame x y zoom whole)
+  pure (value "url", value "revision", frame)
+  where
+    values = M.fromList ps
+    value key = M.findWithDefault "" key values
+    percent key
+      | let raw = value key, T.length raw <= 3, T.all isDigit raw, Just n <- readMaybe (T.unpack raw) = Right n
+      | otherwise = Left (InvalidEdit ("Enter a whole percentage for " <> key <> "."))
 
 validName :: Text -> Checked ()
 validName name = require (not (T.null name) && T.length name <= 80 && not (T.any isControl name))

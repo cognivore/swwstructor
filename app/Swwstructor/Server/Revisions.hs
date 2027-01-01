@@ -4,7 +4,7 @@
 -- nor row ids. In particular, a section may be at a different index after a
 -- move. Check its address AND its contents under the site lock at publication.
 module Swwstructor.Server.Revisions
-  ( siteRevision, siteMetaRevision, themeRevision, containerRevision
+  ( siteRevision, siteMetaRevision, themeRevision, containerRevision, frameRevision
   , sectionRevision, newSectionRevision, pageTitleRevision, fingerprint, validRevision
   , pageUrl, sectionUrl, component
   ) where
@@ -40,6 +40,10 @@ siteMetaRevision site = stamp "site" [str (siteTitle site), str (siteDescription
 
 themeRevision :: Theme -> Text
 themeRevision th = stamp "theme" [themeToJSON th]
+
+-- Unrelated edits, even to a page using this image, leave the token valid.
+frameRevision :: SiteSpec -> Text -> Text
+frameRevision site url = stamp "frame" [str url, frameToJSON (frameFor site url)]
 
 containerRevision :: SiteSpec -> Text -> Text
 containerRevision site path = stamp "container"

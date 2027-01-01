@@ -57,6 +57,10 @@ the supported tags from that union.
 
 - A `PartialSpec` can include other partials. The server wraps each page with
   `header` and `footer` when present. Older sites may omit `partials`.
+- The optional `frames` map shares a `PhotoFrame` across every use of a local
+  `/assets/` or `/media/` photo. See the [framing example](../webmonad-contrib/README.md#frame-a-photo-across-the-site)
+  for focus coordinates, zoom and fit. Each `ImageRef` keeps its own caption
+  and dimensions.
 - `scheduleClass` describes ticket redemption. Slot times use the site's local
   clock. The default capacity is six. Omit `maxWeekly` or set it to zero for
   unlimited weekly sessions.

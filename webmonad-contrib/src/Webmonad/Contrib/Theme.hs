@@ -241,11 +241,9 @@ themeCss th =
         , ".sww-figure{width:100%;height:100%;min-height:120px;border-radius:var(--sww-radius);"
         , "  background:linear-gradient(135deg,var(--sww-border),var(--sww-bg) 70%);"
         , "  display:flex;align-items:flex-end;padding:10px;overflow:hidden;position:relative;}"
-        -- The -img variant stacks photo over caption inside the FIXED-height
-        -- window box: the photo flexes to fill whatever the caption leaves and
-        -- cover-crops to it, so the rendered box always equals the solved box.
-        , ".sww-figure-img{padding:0;flex-direction:column;align-items:stretch;}"
-        , ".sww-figure-img .sww-img{flex:1 1 auto;min-height:0;height:auto;}"
+        -- Zooming must never cover the caption or enlarge the layout.
+        , ".sww-figure-img{padding:0;display:grid;grid-template:minmax(0,1fr) auto/minmax(0,1fr);align-items:stretch;}"
+        , ".sww-photo{min-height:0;min-width:0;overflow:hidden;}"
         , ".sww-img{width:100%;height:100%;object-fit:cover;border-radius:var(--sww-radius);display:block;}"
         , ".sww-figcap{font-family:var(--sww-body);font-size:11px;color:var(--sww-muted);"
         , "  background:var(--sww-bg);padding:2px 6px;border-radius:4px;position:absolute;left:8px;bottom:8px;opacity:.9;}"

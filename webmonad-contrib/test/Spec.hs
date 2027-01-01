@@ -3,6 +3,7 @@
 module Main (main) where
 
 import Control.Monad (forM_, unless)
+import Data.Either (isLeft)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -25,6 +26,7 @@ main = do
   validation
   responsive
   publication
+  framing
   partials
   projection
   putStrLn "webmonad-contrib tests passed"
@@ -73,6 +75,13 @@ geometry = do
   same "a taller rail repacks following rows" [0, 0, 200 + gap, 240 + 2 * gap, 240 + 2 * gap, 330 + 3 * gap]
     (map WM.ry (rects measured))
   same "resizing back drops old measurements" (Right desktop) (resize plan (WM.ctx0 wide) 820)
+  let photo key aspect = (aspect, window (WM.figure key aspect 640) key)
+      photos = weightedGrid 2 20 [photo "portrait" 0.75, photo "wide" 1.25, photo "last" 1]
+  photoPlan <- expect (prepare photos)
+  pictures <- expect (resize photoPlan (WM.ctx0 wide) 820)
+  same "weights retain equal natural heights and the last row keeps its own cap"
+    [WM.Rect 0 0 300 400, WM.Rect 320 0 500 400, WM.Rect 0 (400 + gap) 820 640]
+    (rects pictures)
   forM_ [320, WM.breakpointPx - 0.5, WM.breakpointPx, 1440] $ \width -> do
     let ctx = WM.ctx0 (WM.Viewport width 720)
     placed <- expect (resize plan ctx width)
@@ -161,6 +170,58 @@ publication = do
 
 site :: [PageSpec] -> [Partial] -> SiteSpec
 site = SiteSpec "Journal" "" Nothing defaultTheme [] Nothing
+
+framing :: IO ()
+framing = do
+  let legacy = site [] []
+      local = "/assets/class.jpg"
+      uploaded = "/media/class.jpg"
+  same "legacy site has no overrides" Map.empty (siteFrames legacy)
+  same "no added key in legacy documents" Nothing (siteSpecToJSON legacy WM..:? "frames")
+  same "default centered cover" (Right defaultFrame) (photoFrame 50 50 100 False)
+  focus <- expect (photoFrame 0 100 250 False)
+  whole <- expect (photoFrame 100 0 100 True)
+  let frames = Map.fromList [(local, focus), (uploaded, whole)]
+      configured = withSiteFrames frames legacy
+      edited = configured {siteTitle = "Baking", sitePartials = [Partial "logo" []]}
+  same "frames survive old record updates" frames (siteFrames edited)
+  same "framed site round trip" (Right edited) (siteSpecFromJSON (siteSpecToJSON edited))
+  same "missing settings are centered" defaultFrame (frameFor edited "/media/other.jpg")
+  same "remove final override" legacy (withSiteFrames Map.empty configured)
+  same "focus, zoom and fit" (0, 100, 250, False) (focusX focus, focusY focus, frameZoom focus, fitWhole focus)
+  forM_ [(-1,0,100),(101,0,100),(50,-1,100),(50,101,100),(1,1,99),(1,1,251)] $ \(x,y,z) ->
+    check "out-of-bounds focus or zoom" (isLeft (photoFrame x y z False))
+  let frame = frameToJSON focus
+      change field val = case frame of
+        WM.JObj pairs -> WM.JObj ((field, val) : filter ((/= field) . fst) pairs)
+        _ -> frame
+      withPhotos pairs = WM.JObj [("title", WM.JStr "Photos"), ("frames", WM.JObj pairs)]
+  check "minimal framed document" (not (isLeft (siteSpecFromJSON (withPhotos [(T.unpack local, frame)]))))
+  forM_ [change "x" (WM.JNum 0.5), change "y" (WM.JNum (0/0)), change "zoom" (WM.JNum (1/0)),
+         change "zoom" (WM.JStr "120"), change "fit" (WM.JStr "stretch"), WM.JObj []] $ \bad ->
+    check "invalid frame rejected on load" (isLeft (siteSpecFromJSON (withPhotos [(T.unpack local, bad)])))
+  forM_ ["/assets/", "/assets/.a", "/media/../secret.jpg", "/media/a%2fb", "/media/a?x", "/assets/a#b",
+         "//assets/a", "https://example.org/a", "/other/file.jpg", "/media/" <> replicate 121 'a'] $ \url ->
+    check ("invalid photo key " <> url) (isLeft (framesFromJSON (WM.JObj [(url, frame)])))
+  check "duplicate keys rejected" (isLeft (siteSpecFromJSON (withPhotos (replicate 2 (T.unpack local, frame)))))
+
+  let img url = (imageRef "Class") {imgSrc = Just url}
+      lead = (story "Lead") {storyImage = Just (img local)}
+      rail = (story "Rail") {storyImage = Just (img uploaded)}
+      card = Product "Ticket" "" (price EUR 20) (Just (img "/assets/ticket.png")) (BuyTarget "walk") OnSale
+      pages = [ PageSpec "/visit" "Visit" [IncludePartial "pair", IncludePartial "pair", StoryRow [lead]]
+              , PageSpec "/" "Home" [ProductGrid Nothing Nothing [card]] ]
+      shared = [ Partial "header" [Hero (HeroContent Nothing "Class" Nothing Nothing (Just (img "/assets/logo.png")) Nothing)]
+               , Partial "pair" [IncludePartial "a", FeatureSplit 0.5 5 [lead] [rail]]
+               , Partial "a" [IncludePartial "pair", Gallery Nothing [img uploaded, imageRef "Placeholder"]]
+               , Partial "unused" [Gallery Nothing [img "/assets/unused.png"]]]
+  same "photo usage across repeated and cyclic includes, grids and headers"
+    (Map.fromList [(local, ["/visit"]), (uploaded, ["/visit"]), ("/assets/ticket.png", ["/"]), ("/assets/logo.png", ["/visit","/"])])
+    (photoUsage (site pages shared))
+  let variants = [(img local) {imgAspect = a} | a <- [1.5, 1, 1.5, 2, 0, -1, 1/0, 0/0]]
+      unused = Partial "proposed" [Gallery Nothing variants]
+  same "first-authored, finite, positive aspects including unplaced blocks"
+    (Map.singleton local [1.5, 1, 2]) (photoRatios (site [] [unused]))
 
 note :: Text -> SectionSpec
 note = ProseSection Nothing Nothing

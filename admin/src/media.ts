@@ -1,7 +1,8 @@
 // AI-generated TypeScript, model GPT-6, reasoning effort unavailable.
 import {all,button,node,request,message} from "./dom"
-
-type Photo = {name:string,url:string,bytes:number}
+import {adjust, originalRatio, photos, searchTerms, thumbnail, usage, type Photo} from "./framing"
+import {placementRatio} from "./preview"
+import type {FormModel} from "./document"
 
 async function optimized(file: File) {
   if (!/^image\/(jpeg|png|webp|heic|heif|avif)$/i.test(file.type)) return file
@@ -77,19 +78,62 @@ export function library() {
   count.setAttribute("role","status")
   search.after(count)
   search.oninput = () => {
-    for (const card of cards) card.hidden = !card.querySelector("code")?.textContent?.toLowerCase().includes(search.value.trim().toLowerCase())
-    count.textContent = search.value ? cards.filter(card=>!card.hidden).length + " matches" : ""
+    const query = search.value.trim().toLowerCase()
+    for (const card of cards) {
+      const terms = card.dataset.terms || card.querySelector("code")?.textContent?.toLowerCase()
+      card.hidden = !terms?.includes(query)
+    }
+    form.hidden = !!query && !choose.disabled && !log.childElementCount
+    for (const group of all("#library .card")) {
+      group.hidden = !!query && !group.querySelector(".mediacard:not([hidden])")
+    }
+    const found = cards.filter(card=>!card.hidden).length
+    count.textContent = !query ? "" : found ? found+(found===1?" match":" matches") : "No photos match. Try a different filename or page."
   }
+  search.placeholder = "Find by filename or page…"
+  const retry = button("Retry",()=>void enable())
+  const note = node("div","hint")
+  note.setAttribute("role","status")
+  form.after(note)
+  // Retain the server-rendered links until the framing service is ready.
+  async function enable() {
+    note.replaceChildren()
+    try {
+      const list = new Map((await photos()).map(item=>[item.url,item]))
+      for (const card of cards) {
+        const link = card.querySelector("a")
+        const item = list.get(link?.getAttribute("href") || "")
+        if (!item || !link) continue
+        let photo = item
+        const opener = button("",()=>adjust(photo,refresh),"photo-edit")
+        opener.setAttribute("aria-label","Adjust framing for "+photo.name)
+        const used = node("span","photo-usage")
+        card.querySelector(".meta")!.append(used)
+        function refresh(next:Photo) {
+          photo = next
+          opener.replaceChildren(thumbnail(photo),node("span","photo-edit-label","Adjust framing"))
+          used.textContent = usage(photo)
+          used.title = usage(photo,Infinity)
+          card.dataset.terms = searchTerms(photo)
+        }
+        refresh(photo)
+        link.replaceWith(opener)
+      }
+      search.dispatchEvent(new Event("input"))
+      note.remove()
+    } catch (error) { note.append("Framing unavailable. "+message(error)+" ",retry) }
+  }
+  void enable()
 }
 
-async function picker(field: HTMLInputElement) {
+async function picker(field: HTMLInputElement, update:(list:Photo[])=>void) {
   const dialog = node("dialog","media-picker")
   dialog.setAttribute("aria-label","Choose an image")
   const head = node("header","page-head")
   head.append(node("h2","","Choose an image"),button("Cancel",()=>dialog.close(),"quiet"))
   const filter = node("input")
   filter.type = "search"
-  filter.placeholder = "Search filenames"
+  filter.placeholder = "Search filenames or pages"
   filter.setAttribute("aria-label",filter.placeholder)
   const choose = node("input","studio-sr")
   choose.type = "file"
@@ -117,22 +161,23 @@ async function picker(field: HTMLInputElement) {
     if (!choose.files?.[0]) return
     busy = true
     status.textContent = "Uploading…"
-    try { use(await upload(choose.files[0])) }
+    try {
+      use(await upload(choose.files[0]))
+      update(await photos())
+    }
     catch (e) { status.textContent = message(e) }
     finally { busy = false }
   }
   try {
-    const data = await (await request("/admin/editor/v1/media")).json() as Photo[]
+    const data = await photos()
+    update(data)
     const show = () => {
-      const photos = data.filter(p=>p.name.toLowerCase().includes(filter.value.trim().toLowerCase()))
+      const query = filter.value.trim().toLowerCase()
+      const photos = data.filter(p=>searchTerms(p).includes(query))
       if (!busy) status.textContent = photos.length ? photos.length+" photos" : "No photos found. Try another search or upload a new photo."
       grid.replaceChildren(...photos.map(p => {
         const b = button(p.name,()=>use(p.url),"quiet")
-        const img = node("img")
-        img.alt = ""
-        img.loading = "lazy"
-        img.src = p.url
-        b.prepend(img)
+        b.prepend(thumbnail(p))
         b.setAttribute("aria-pressed",String(p.url === field.value))
         return b
       }))
@@ -142,14 +187,66 @@ async function picker(field: HTMLInputElement) {
   } catch (e) { status.textContent = message(e) }
 }
 
-export function imageFields(form:HTMLFormElement) {
-  const add = () => {
-    for (const box of all(".image-picker:not([data-ready])",form)) {
-      box.dataset.ready = ""
-      const input = box.querySelector("input")!
-      box.append(button("Choose image",()=>void picker(input)))
+export function imageFields(model:FormModel, preview:()=>void) {
+  const catalog = new Map<string,Photo>()
+  const tools = new WeakMap<HTMLElement,()=>void>()
+  const update = (list:Photo[]) => {
+    for (const photo of list) catalog.set(photo.url,photo)
+    render()
+  }
+  function attach(box:HTMLElement) {
+    const input = box.querySelector("input")!
+    const ratio = box.closest("fieldset")!.querySelector<HTMLInputElement>('input[name$="-aspect"]')!
+    const choose = button("Choose image",()=>void picker(input,update))
+    const framing = button("Adjust framing",()=>{
+      const photo = catalog.get(input.value)
+      if (photo) adjust(photo,next=>{update([next]);preview()},placementRatio(model.form,input) || ratio.valueAsNumber)
+    })
+    const frame = node("div","placed-photo")
+    const strip = node("div","photo-actions")
+    let current:Photo|undefined, natural = 0
+    const match = button("Use photo ratio",()=>{
+      if (natural<0.01 || natural>100) return
+      ratio.value = String(natural)
+      ratio.dispatchEvent(new Event("input",{bubbles:true}))
+    },"quiet")
+    match.title = "Match the original width and height proportions. The height limit still applies."
+    strip.append(choose,framing,match)
+    box.append(frame,strip)
+    const refresh = () => {
+      const next = catalog.get(input.value)
+      if (current !== next) {
+        current = next
+        natural = 0
+        frame.replaceChildren()
+        if (next) {
+          const thumb = thumbnail(next)
+          const image = thumb.querySelector("img")!
+          image.onload = () => originalRatio(image,aspect=>{
+            if (current!==next) return
+            natural = Number(aspect.toFixed(6))
+            refresh()
+          })
+          frame.append(thumb)
+        }
+      }
+      frame.hidden = framing.hidden = !current
+      match.hidden = natural<0.01 || natural>100 || Math.abs(natural-ratio.valueAsNumber)<0.000001
+    }
+    return refresh
+  }
+  let started = false
+  function render() {
+    for (const box of all(".image-picker",model.form)) {
+      if (!tools.has(box)) tools.set(box,attach(box))
+      tools.get(box)!()
+      if (!started) {
+        started = true
+        void photos().then(update).catch(()=>{ started = false })
+      }
     }
   }
-  add()
-  new MutationObserver(add).observe(form,{childList:true,subtree:true})
+  render()
+  // FormModel refreshes local, undo and remote changes before this listener.
+  model.doc.on("update",render)
 }

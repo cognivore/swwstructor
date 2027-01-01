@@ -6,6 +6,7 @@ module Swwstructor.Server.Admin.History (historyPage, reviewPage, restore) where
 
 import Data.Maybe (fromMaybe)
 import Data.List (nub)
+import qualified Data.Map.Strict as M
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time (defaultTimeLocale, formatTime)
@@ -15,6 +16,7 @@ import Swwstructor.Html
 import Swwstructor.Server.Admin.Shell
 import Swwstructor.Server.Revisions
 import Swwstructor.Server.Store
+import Swwstructor.Templates (photoUsage)
 
 historyPage :: Int -> [(Version, Maybe SiteSpec)] -> Bool -> Html
 historyPage offset entries more = editorDoc "Version history" $
@@ -43,30 +45,46 @@ reviewPage version live previous = editorDoc "Review a version" $
   elAttr "div" [("class","wrap version-list")] (
     elAttr "a" [("href","/admin/history")] (esc "← Version history")
     <> el "header" (el "h1" (esc "Review changes") <> elAttr "p" [("class","muted")]
-          (esc "Compare this earlier copy with the current site. A restore saves another version. Tickets, photos and account settings stay as they are."))
+          (esc "Compare this earlier copy with the current site. A restore saves another version. Tickets, original photos and account settings stay as they are."))
     <> elAttr "div" [("class","card")] (if null changes then el "p" (esc "This version is already live.") else htmlConcat changes)
     <> if null changes then mempty else restoreButton "all" "" "Restore entire site")
   where
     changes =
       [row "Theme" "theme" "" | siteTheme live /= siteTheme previous]
       <> [row "Site title and description" "site" "" | siteMetaRevision live /= siteMetaRevision previous]
+      <> [frameRow url | url <- M.keys (M.union (siteFrames live) (siteFrames previous))
+                       , frameFor live url /= frameFor previous url]
       <> [row (fromMaybe p (partialPathName p)) "container" p
          | p <- nub (paths previous <> paths live)
          , containerExists live p /= containerExists previous p || containerRevision live p /= containerRevision previous p]
     paths s = map pagePath (sitePages s) <> map (partialPath . partialName) (sitePartials s)
+    earlierUses = photoUsage previous
+    frameRow url = elAttr "div" [("class","restore-row")] (
+      el "strong" (esc ("Photo framing · " <> url))
+      <> elAttr "div" [("class","inline")] (
+        el "span" (esc (framing (frameFor previous url)))
+        <> (case M.lookup url earlierUses of
+              Just (p:_) -> preview p
+              _ -> mempty)
+        <> restoreButton "frame" url "Restore"))
+    framing frame
+      | fitWhole frame = "Full photo"
+      | otherwise = "Focus " <> pct (focusX frame) <> ", " <> pct (focusY frame) <> " · Zoom " <> pct (frameZoom frame)
+    pct n = T.pack (show n) <> "%"
+    preview path = elAttr "a" [("href","/admin/render?v=" <> version <> "&path=" <> component (if T.null path then "/" else path))
+                              ,("target","_blank"),("rel","noopener")] (esc "Preview")
     row title kind path = elAttr "div" [("class","restore-row")] (
       el "strong" (esc title)
       <> if kind == "container" && not (containerExists previous path)
            then el "span" (esc "Added since this version")
            else elAttr "div" [("class","inline")] (
              (if kind == "site" then el "span" (esc (siteTitle previous <> " · " <> siteDescription previous))
-              else elAttr "a" [("href","/admin/render?v=" <> version <> "&path=" <> component (if T.null path then "/" else path))
-                              ,("target","_blank"),("rel","noopener")] (esc "Preview"))
+              else preview path)
              <> restoreButton kind path "Restore"))
     restoreButton kind path label = elAttr "form"
       [("method","post"),("action","/admin/history/restore")
-      ,("data-confirm",if kind=="all" then "Restore all pages, shared blocks, site details and theme?" else "Restore just this item?")] (
-       hidden "v" version <> hidden "revision" (siteRevision live)
+      ,("data-confirm",if kind=="all" then "Restore all pages, shared blocks, photo framing, site details and theme?" else "Restore just this item?")] (
+       hidden "v" version <> hidden "revision" (if kind == "frame" then frameRevision live path else siteRevision live)
        <> hidden "scope" kind <> hidden "path" path
        <> elAttr "button" [("class","button"),("type","submit")] (esc label))
 
@@ -75,6 +93,10 @@ restore :: Text -> Text -> SiteSpec -> SiteSpec -> Either EditError SiteSpec
 restore "all" _ previous _ = Right previous
 restore "theme" _ previous live = Right live {siteTheme = siteTheme previous}
 restore "site" _ previous live = Right (setSiteMeta (siteTitle previous) (siteDescription previous) live)
+restore "frame" url previous live
+  | M.member url (siteFrames previous) || M.member url (siteFrames live) =
+      let frames = M.alter (const (M.lookup url (siteFrames previous))) url (siteFrames live)
+       in Right (withSiteFrames frames live)
 restore "container" path previous live
   | Just name <- partialPathName path
   , [old] <- filter ((== name) . partialName) (sitePartials previous) =

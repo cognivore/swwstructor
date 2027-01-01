@@ -13,6 +13,7 @@ module Webmonad.Contrib.Partials
   , expandSection
   , dependentPages
   , dependentPartials
+  , photoUsage
   , wouldCreateCycle
   , IncludeIssue (..)
   , includeIssues
@@ -22,14 +23,17 @@ import Data.Graph (SCC (CyclicSCC), stronglyConnComp)
 import Data.List (sort)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import Webmonad.Contrib.Content
-  ( PageSpec (pagePath, pageSections)
+  ( ImageRef (imgSrc)
+  , PageSpec (pagePath, pageSections)
   , Partial (partialName, partialSections)
   , SectionSpec (IncludePartial)
   , SiteSpec (sitePages, sitePartials)
+  , sectionImages
   )
 
 -- | These two partials, when present, wrap every page automatically.
@@ -90,8 +94,8 @@ references ss = [name | IncludePartial name <- ss]
 
 type Graph = Map Text [Text]
 
-reachable :: Graph -> Text -> Set Text
-reachable graph start = visit Set.empty [start]
+reachable :: Graph -> [Text] -> Set Text
+reachable graph = visit Set.empty
   where
     visit seen [] = seen
     visit seen (name : names)
@@ -99,7 +103,7 @@ reachable graph start = visit Set.empty [start]
       | otherwise = visit (Set.insert name seen) (Map.findWithDefault [] name graph <> names)
 
 dependents :: SiteSpec -> Text -> Set Text
-dependents site = reachable parents
+dependents site start = reachable parents [start]
   where
     parents = Map.fromListWith (<>)
       [(name, [owner]) | (owner, ss) <- Map.toList (definitions site), name <- references ss]
@@ -120,11 +124,26 @@ dependentPartials site name = [p | p <- sitePartials site, Set.member (partialNa
   where
     users = Set.delete name (dependents site name)
 
+-- | Reverse index of photo URLs to the pages using them, once in site
+-- order. Inspect each definition's images once. Repeated and nested
+-- includes need no expanded layout, even when a page uses many photos.
+photoUsage :: SiteSpec -> Map Text [Text]
+photoUsage site = Map.fromListWith (<>)
+  [(url, [pagePath pg]) | pg <- reverse (sitePages site), url <- Set.toList (onPage (pageSections pg))]
+  where
+    defs = definitions site
+    links = Map.map references defs
+    shared = Map.map sources defs
+    onPage sections =
+      let names = reachable links (headerPartial : footerPartial : references sections)
+       in Set.unions (sources sections : mapMaybe (`Map.lookup` shared) (Set.toList names))
+    sources = Set.fromList . mapMaybe imgSrc . concatMap sectionImages
+
 -- | Would adding @IncludePartial child@ to @parent@ close a loop? Works with
 -- proposed names too, so an editor can check an extraction before writing it.
 wouldCreateCycle :: SiteSpec -> Text -> Text -> Bool
 wouldCreateCycle site parent child =
-  Set.member parent (reachable (Map.map references (definitions site)) child)
+  Set.member parent (reachable (Map.map references (definitions site)) [child])
 
 -- | Diagnostics from the original, unexpanded content. Missing references
 -- include the owner, zero-based local index and missing name. Cycles list the

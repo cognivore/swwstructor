@@ -22,6 +22,7 @@ import qualified Data.ByteString as BS
 import Data.Char (isAlphaNum, isAscii, isDigit, toLower)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Webmonad.Contrib.Framing (isSafeMediaName)
 
 -- | The closed set of media types the library STORES — images only (this is
 -- the site's photo library, not a file share), and only formats browsers can
@@ -129,16 +130,3 @@ mediaFileName origName hashPrefix kind =
   sanitizeBaseName origName <> "-" <> T.filter hexish (T.toLower hashPrefix) <> "." <> kindExtension kind
   where
     hexish c = isDigit c || (c >= 'a' && c <= 'f')
-
--- | What the public @\/media\/:file@ route (and delete) will touch: a single
--- flat, visible file name in the library's character set — no separators, no
--- dotfiles, no traversal, bounded length.
-isSafeMediaName :: Text -> Bool
-isSafeMediaName name =
-  not (T.null name)
-    && T.length name <= 120
-    && not ("." `T.isPrefixOf` name)
-    && not (".." `T.isInfixOf` name)
-    && T.all ok name
-  where
-    ok c = (isAscii c && isAlphaNum c) || c == '-' || c == '_' || c == '.'

@@ -36,6 +36,20 @@ export interface ImageRef {
   cap: number;
 }
 
+/** One non-destructive setting for every use of a local photo. */
+export interface PhotoFrame {
+  /** Horizontal focus, whole percent of the original width from the left (0–100). */
+  x: number;
+  /** Vertical focus, whole percent of the original height from the top (0–100). */
+  y: number;
+  /** Whole percent of the cover scale (100–250). */
+  zoom: number;
+  /** Fill the available space or show the whole original image. */
+  fit: "cover" | "contain";
+}
+
+export type PhotoUrl = `/assets/${string}` | `/media/${string}`;
+
 /** A call-to-action link. (Haskell `Cta`.) */
 export interface Cta {
   label: string;
@@ -377,6 +391,8 @@ export interface SiteSpec {
   pages: PageSpec[];
   /** Older documents may omit this array. The decoder defaults it to []. */
   partials?: PartialSpec[];
+  /** Each missing entry defaults to centered cover at 100% zoom. */
+  frames?: Partial<Record<PhotoUrl, PhotoFrame>>;
 }
 
 /* -------------------------------------------------------------------------- */

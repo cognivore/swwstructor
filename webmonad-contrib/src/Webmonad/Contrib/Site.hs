@@ -10,7 +10,7 @@ module Webmonad.Contrib.Site
   , Tracker (..)
   , Insights (..)
   , PageMode (..)
-  , Publication (..), defaultPublication, renderPublication
+  , Publication (..), defaultPublication, renderPublication, renderPublicationWithFrames
   , pageContentWidth
   , pagePad
   , renderStage
@@ -36,7 +36,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Webmonad.Contrib.Block
   ( Block (..), Classes, HtmlBlock (runHtmlBlock), buildBlock, defaultClasses
-  , PageRole (..), inPage, heading, paragraph, previewBlock, renderBlock
+  , PageRole (..), inPage, heading, paragraph, previewBlock, renderBlock, withPhotoFrames
   )
 import Webmonad.Contrib.Html
   ( Html
@@ -49,6 +49,7 @@ import Webmonad.Contrib.Html
   )
 import Webmonad.Contrib.Content (SectionSpec)
 import Webmonad.Contrib.Edit (sectionTagOf)
+import Webmonad.Contrib.Framing (PhotoFrame)
 import Webmonad.Contrib.Responsive (figureStyle, runResponsiveSections)
 import Webmonad.Contrib.Templates (Section (secBlocks, secLayout), renderSections)
 import Webmonad.Contrib.Theme (Theme, themeCss, themeFontLink, themeMaxWidth)
@@ -141,8 +142,12 @@ defaultPublication = Publication defaultClasses Nothing "" Nothing
 -- | Compose an already resolved page (including the results of integrations).
 -- The interactive showcase uses local examples and never loads analytics.
 renderPublication :: Publication -> PageMode -> Theme -> Text -> Maybe Text -> [SectionSpec] -> Html
-renderPublication config mode th title footer sections =
-  published config (map sectionTagOf sections) mode th title footer (renderSections sections)
+renderPublication = renderPublicationWithFrames M.empty
+
+-- | Use the framing map from the same site snapshot as the page content.
+renderPublicationWithFrames :: Map Text PhotoFrame -> Publication -> PageMode -> Theme -> Text -> Maybe Text -> [SectionSpec] -> Html
+renderPublicationWithFrames frames config mode th title footer sections =
+  published frames config (map sectionTagOf sections) mode th title footer (renderSections sections)
 
 -- | A complete responsive document. The viewport argument is preserved for
 -- source compatibility. The browser's actual viewport governs this layout.
@@ -156,10 +161,10 @@ renderPreviewPage = renderPageWith defaultClasses Preview
 -- | Choose the host's class copy and routes and whether to enable clients.
 renderPageWith :: Classes -> PageMode -> Theme -> Text -> Maybe Text -> Section -> Viewport -> Html
 renderPageWith classes mode th title footer section _ =
-  published defaultPublication {publicationClasses = classes} [] mode th title footer section
+  published M.empty defaultPublication {publicationClasses = classes} [] mode th title footer section
 
-published :: Publication -> [Text] -> PageMode -> Theme -> Text -> Maybe Text -> Section -> Html
-published config kinds mode th title footer section =
+published :: Map Text PhotoFrame -> Publication -> [Text] -> PageMode -> Theme -> Text -> Maybe Text -> Section -> Html
+published frames config kinds mode th title footer section =
   renderDocumentWith extra th analytics title footer $
     banner <> elAttr "main" [("data-page",path) | not (T.null path)] (renderGroups kinds perWindow th section) <> scripts
   where
@@ -180,7 +185,7 @@ published config kinds mode th title footer section =
       | Just (wId w) == primary = PageTitle
       | Just (wId w) == leadImage = LeadImage
       | otherwise = Ordinary
-    perWindow w = inPage path classes draw (role w)
+    perWindow w = withPhotoFrames frames (role w) (inPage path classes draw (role w))
     extra = htmlConcat $
       [voidElAttr "link" [("rel","stylesheet"),("href",href)]
        | Just href <- [publicationStyle config], "/" `T.isPrefixOf` href,

@@ -6,6 +6,7 @@ module Swwstructor.Site
   ( module Webmonad.Contrib.Site
   , renderStage
   , renderStageWith
+  , renderStageWithFrames
   , renderStaticPage
   , renderStaticPageWith
   , renderFullPage
@@ -16,7 +17,8 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import StickyWM (Viewport)
-import Webmonad.Contrib.Block (Classes (..), defaultClasses, renderBlock)
+import Webmonad.Contrib.Block (Classes (..), PageRole (Ordinary), defaultClasses, renderBlock, withPhotoFrames)
+import Webmonad.Contrib.Framing (PhotoFrame)
 import Webmonad.Contrib.Html (Html)
 import Webmonad.Contrib.Site hiding
   ( renderFullPage, renderPreviewPage, renderStage, renderStageWith
@@ -32,7 +34,10 @@ renderStage :: Theme -> Section -> Viewport -> Html
 renderStage th = renderStageWith th Map.empty
 
 renderStageWith :: Theme -> Map String Double -> Section -> Viewport -> Html
-renderStageWith = renderStageUsing (renderBlock classes)
+renderStageWith = renderStageWithFrames Map.empty
+
+renderStageWithFrames :: Map Text PhotoFrame -> Theme -> Map String Double -> Section -> Viewport -> Html
+renderStageWithFrames frames = renderStageUsing (withPhotoFrames frames Ordinary (renderBlock classes))
 
 renderStaticPage :: Theme -> Text -> Section -> Viewport -> Html
 renderStaticPage th title = renderStaticPageWith th title Map.empty

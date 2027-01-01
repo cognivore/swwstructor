@@ -52,7 +52,7 @@ module Webmonad.Contrib.Block
     -- * Interpreters
   , Classes (..)
   , defaultClasses
-  , PageRole (..), inPage
+  , PageRole (..), inPage, withPhotoFrames
   , renderBlock
   , previewBlock
   , HtmlBlock (..)
@@ -64,8 +64,11 @@ module Webmonad.Contrib.Block
   ) where
 
 import Data.List (sortOn)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
+import Webmonad.Contrib.Framing (PhotoFrame, fitWhole, focusX, focusY, frameZoom)
 import Webmonad.Contrib.Html
   ( Html
   , elAttr
@@ -293,7 +296,7 @@ instance BlockSym HtmlBlock where
       elAttr "div" [("class", "sww-brand")] $
         elAttr "a" [("href", "/"), ("class", "sww-brandlink")] (esc t)
   navBar = HtmlBlock . navigation ""
-  figureBox cap src = HtmlBlock (picture False cap src)
+  figureBox cap src = HtmlBlock (picture Nothing False cap src)
   priceTag p = HtmlBlock $ elAttr "span" [("class", "sww-price")] (esc (formatPrice p))
   buyButton (BuyTarget tgt) lbl =
     HtmlBlock $
@@ -332,11 +335,26 @@ navigation path links =
       | l <- links
       ]
 
-picture :: Bool -> Text -> Maybe Text -> Html
-picture priority cap src = case src of
+-- The image and its clip share a box. Using the same point for alignment
+-- and scaling keeps it in the frame at every size, without a resize client.
+photoStyle :: PhotoFrame -> [(Text, Text)]
+photoStyle frame
+  | fitWhole frame = [("style", "object-fit:contain;object-position:center;")]
+  | otherwise = [("style", "object-fit:cover;object-position:" <> point <> ";" <> zoom)]
+  where
+    point = T.pack (show (focusX frame)) <> "% " <> T.pack (show (focusY frame)) <> "%"
+    zoom
+      | frameZoom frame == 100 = ""
+      | otherwise = "transform-origin:" <> point <> ";transform:scale("
+          <> T.pack (show (fromIntegral (frameZoom frame) / 100 :: Double)) <> ");"
+
+picture :: Maybe PhotoFrame -> Bool -> Text -> Maybe Text -> Html
+picture frame priority cap src = case src of
   Just url ->
     elAttr "div" [("class", "sww-figure sww-figure-img")] $
-      voidElAttr "img" ([("class", "sww-img"), ("src", safeHref url), ("alt", cap)] <> loading)
+      elAttr "div" [("class","sww-photo")]
+        (voidElAttr "img" ([("class", "sww-img"), ("src", safeHref url), ("alt", cap)]
+          <> loading <> maybe [] photoStyle frame))
         <> figcap
   Nothing ->
     elAttr "div" [("class","sww-figure"), ("role","img"), ("aria-label",cap)] figcap
@@ -350,6 +368,17 @@ picture priority cap src = case src of
 -- lead one page and appear after a heading elsewhere.
 data PageRole = PageTitle | LeadImage | Ordinary deriving (Eq, Show)
 
+-- | Apply a shared photo preference to each matching figure, including
+-- inside muted cards. Captions, dimensions and priority belong to the use.
+withPhotoFrames :: Map Text PhotoFrame -> PageRole -> (Block -> Html) -> Block -> Html
+withPhotoFrames frames role draw b = maybe (draw b) id (framed b)
+  where
+    framed (BFigureBox cap (Just url)) = do
+      frame <- Map.lookup url frames
+      pure (picture (Just frame) (role == LeadImage) cap (Just url))
+    framed (BMuted inner) = runHtmlBlock . muted . HtmlBlock <$> framed inner
+    framed _ = Nothing
+
 -- | Decorate an HTML interpreter with document-level semantics. Keep these
 -- decisions out of the stored content and off the resize path.
 inPage :: Text -> Classes -> (Block -> Html) -> PageRole -> Block -> Html
@@ -357,7 +386,7 @@ inPage path classes draw role b = case b of
   BNavBar links -> navigation path links
   BHeading title | role == PageTitle -> headlineHtml "h1" title Nothing
   BHeadingLink title href | role == PageTitle -> headlineHtml "h1" title (Just href)
-  BFigureBox caption url | role == LeadImage -> picture True caption url
+  BFigureBox caption url | role == LeadImage -> picture Nothing True caption url
   BUpcomingClasses key title intro filters offers ->
     offerCardsAt (role == PageTitle) classes key title intro filters offers
   _ -> draw b

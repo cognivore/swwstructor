@@ -3,6 +3,18 @@ import {all, message, node, request} from "./dom"
 import type {FormModel} from "./document"
 import {target} from "./drafts"
 
+// Use the visible photo area after the figure's height limit and caption
+// have been laid out. The same photo can have several uses in a section.
+export function placementRatio(form:HTMLFormElement, input:HTMLInputElement) {
+  const doc = document.querySelector<HTMLIFrameElement>(".preview iframe")?.contentDocument
+  if (!doc) return
+  const index = all<HTMLInputElement>(".image-picker input",form).filter(f=>f.value===input.value).indexOf(input)
+  const photo = all<HTMLImageElement>("[data-current] .sww-photo img",doc)
+    .filter(img=>img.getAttribute("src")===input.value)[index]
+  const rect = photo?.parentElement?.getBoundingClientRect()
+  if (rect?.width && rect.height) return rect.width/rect.height
+}
+
 export function preview(model?:FormModel) {
   const pane = document.querySelector<HTMLElement>(".preview")
   if (!pane) return () => {}

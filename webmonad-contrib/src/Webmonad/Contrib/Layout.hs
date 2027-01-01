@@ -20,6 +20,7 @@ module Webmonad.Contrib.Layout
   , beside
   , tall
   , grid
+  , weightedGrid
   , pinTo
   , namespace
   , mapWindows
@@ -98,14 +99,19 @@ tall n ratio gutter xs = case splitAt n xs of
 -- shares its available width equally. Nonpositive limits mean a single
 -- column. Handles an empty or changing catalogue without empty splits.
 grid :: Int -> Double -> [Layout a] -> Layout a
-grid n gutter xs
-  | n <= 1 = stack xs
+grid n gutter = weightedGrid n gutter . map (1,)
+
+-- | Like 'grid', with independent weights per row. Using width / height
+-- as the weight gives neighbouring pictures the same natural height.
+weightedGrid :: Int -> Double -> [(Double, Layout a)] -> Layout a
+weightedGrid n gutter xs
+  | n <= 1 = stack (map snd xs)
   | otherwise = case splitAt n xs of
-      (_, []) -> row gutter xs
-      (first, rest) -> stack (row gutter first : more rest)
+      (_, []) -> columns gutter xs
+      (first, rest) -> stack (columns gutter first : more rest)
   where
     more [] = []
-    more ys = let (current, later) = splitAt n ys in row gutter current : more later
+    more ys = let (current, later) = splitAt n ys in columns gutter current : more later
 
 -- | Pin a window until the bottom of the referenced group. This only names
 -- the group. Compose the window and its group into the result exactly once.

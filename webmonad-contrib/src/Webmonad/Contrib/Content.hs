@@ -35,11 +35,17 @@ module Webmonad.Contrib.Content
   , scheduleClass
   , PageSpec (..)
   , Partial (..)
-  , SiteSpec (..)
+  , SiteSpec (SiteSpec, siteTitle, siteDescription, siteBaseUrl, siteTheme, siteNav, siteFooter, sitePages, sitePartials)
+  , module Webmonad.Contrib.Framing
+  , siteFrames
+  , withSiteFrames
+  , frameFor
 
     -- * Derived
   , pricedItems
   , allSectionsOf
+  , sectionImages
+  , photoRatios
   , redeemPath
   , redeemPage
 
@@ -56,10 +62,12 @@ module Webmonad.Contrib.Content
   , siteSpecFromJSON
   ) where
 
+import Data.Containers.ListUtils (nubOrd)
 import Data.Function (on)
 import Data.List (nubBy)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
+import Data.Maybe (mapMaybe, maybeToList)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Webmonad.Contrib.Block
@@ -75,6 +83,7 @@ import Webmonad.Contrib.Block
   , navLabel
   , slotIdOf
   )
+import Webmonad.Contrib.Framing hiding (isSafeMediaName)
 import Webmonad.Contrib.Money (Cents (Cents), Currency, Price (Price), centsInt, currencyCode, currencyOfCode)
 import Webmonad.Contrib.Theme (Theme, defaultTheme, themeFromJSON, themeToJSON)
 import StickyWM (JSON (..), jarr, jnum, jstr, (.:), (.:?))
@@ -240,7 +249,38 @@ data SiteSpec = SiteSpec
   , sitePages :: ![PageSpec]
   , sitePartials :: ![Partial]
   }
+  -- Keep the original constructor usable positionally and by field name.
+  -- Sharing the fields makes every existing record update preserve frames.
+  | FramedSite
+  { siteTitle :: !Text
+  , siteDescription :: !Text
+  , siteBaseUrl :: !(Maybe Text)
+  , siteTheme :: !Theme
+  , siteNav :: ![NavLink]
+  , siteFooter :: !(Maybe Text)
+  , sitePages :: ![PageSpec]
+  , sitePartials :: ![Partial]
+  , photoFrames :: !(Map Text PhotoFrame)
+  }
   deriving (Eq, Show)
+
+siteFrames :: SiteSpec -> Map Text PhotoFrame
+siteFrames SiteSpec{} = M.empty
+siteFrames FramedSite{photoFrames} = photoFrames
+
+frameFor :: SiteSpec -> Text -> PhotoFrame
+frameFor s url = M.findWithDefault defaultFrame url (siteFrames s)
+
+-- | Replace the site's shared settings. Only canonical local image URLs
+-- are eligible. The JSON reader rejects any invalid keys at the boundary.
+withSiteFrames :: Map Text PhotoFrame -> SiteSpec -> SiteSpec
+withSiteFrames frames s
+  | M.null local = copy SiteSpec
+  | otherwise = copy FramedSite local
+  where
+    local = M.filterWithKey (const . validFrameUrl) frames
+    copy mk = mk (siteTitle s) (siteDescription s) (siteBaseUrl s) (siteTheme s)
+                 (siteNav s) (siteFooter s) (sitePages s) (sitePartials s)
 
 -- | Every priced, buyable item across the whole site, as
 -- @(buy-target, display-name, price)@. The server folds this into the buy
@@ -262,6 +302,22 @@ pricedItems site =
 allSectionsOf :: SiteSpec -> [SectionSpec]
 allSectionsOf site =
   concatMap pageSections (sitePages site) <> concatMap partialSections (sitePartials site)
+
+-- | Figures owned directly by one section, in authoring order.
+sectionImages :: SectionSpec -> [ImageRef]
+sectionImages (Hero h) = maybeToList (heroImage h)
+sectionImages (FeatureSplit _ _ main rail) = mapMaybe storyImage (main <> rail)
+sectionImages (StoryRow stories) = mapMaybe storyImage stories
+sectionImages (ProductGrid _ _ products) = mapMaybe prodImage products
+sectionImages (Gallery _ photos) = photos
+sectionImages _ = []
+
+-- | Distinct aspect ratios in authored order. Include reusable blocks even
+-- before their first placement so the media editor can preview them, too.
+photoRatios :: SiteSpec -> Map Text [Double]
+photoRatios s = M.map (nubOrd . reverse) $ M.fromListWith (<>)
+  [(url, [ratio]) | sec <- allSectionsOf s, img <- sectionImages sec, Just url <- [imgSrc img]
+                  , let ratio = imgAspect img, ratio > 0, not (isInfinite ratio)]
 
 -- | What the server adds to a \"schedule a class\" section when it serves a
 -- page: each slot's venue compass point by 'slotIdOf', and the venue chips —
@@ -671,6 +727,7 @@ siteSpecToJSON s =
     , optF "footer" (siteFooter s) jS
     , req "pages" (arrOf pageSpecToJSON (sitePages s))
     , req "partials" (arrOf partialToJSON (sitePartials s))
+    , if M.null (siteFrames s) then [] else req "frames" (framesToJSON (siteFrames s))
     ]
 
 siteSpecFromJSON :: JSON -> Either String SiteSpec
@@ -682,7 +739,8 @@ siteSpecFromJSON v = do
   nav <- decArrAt navLinkOf v "nav"
   pages <- decArrAt pageSpecFromJSON v "pages"
   partials <- decArrAt partialFromJSON v "partials"
-  pure
+  frames <- maybe (Right M.empty) framesFromJSON (v .:? "frames")
+  pure $ withSiteFrames frames
     SiteSpec
       { siteTitle = title
       , siteDescription = maybe "" id (optText v "description")

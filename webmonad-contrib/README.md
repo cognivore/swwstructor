@@ -43,7 +43,7 @@ place = do
 ```
 
 - `window` pairs a measured window with any payload. Combine windows with
-  `stack`, `beside`, `columns`, `row`, `tall` or `grid`. Use `namespace` to
+  `stack`, `beside`, `columns`, `row`, `tall`, `grid` or `weightedGrid`. Use `namespace` to
   reuse a group and keep its sticky references local.
 - Call `prepare` once per layout change. Reuse the `Plan` across `resize`
   calls. The viewport controls the breakpoint and the final argument is
@@ -65,6 +65,40 @@ Use `includeIssues` for missing, duplicate or cyclic definitions, and
 `dependentPages` to find pages affected by an edit. `Projection.projectSite`
 fills catalogue and schedule sections from a host-supplied snapshot. Save
 the authored site and recompute this view when availability changes.
+
+## Frame a photo across the site
+
+Give every use of a photo the same local URL. Keep captions, aspect ratios
+and height limits on each figure. The optional `frames` object sets a shared
+focus point and zoom independent of each figure's shape.
+
+For a mixed gallery, set each figure's aspect to its original width divided
+by its height. The gallery uses these ratios as column weights in
+`weightedGrid`, so neighbours have equal heights until a height limit
+applies. On the web, gallery rows can sit side by side at 34rem of available
+space, even while text columns are stacked. The photo adapts to the final
+box using CSS. No resize events or extra image files are needed.
+
+```json
+{
+  "frames": {
+    "/assets/workshop.jpg": { "x": 48, "y": 72, "zoom": 120, "fit": "cover" },
+    "/media/group.jpg": { "x": 50, "y": 50, "zoom": 100, "fit": "contain" }
+  }
+}
+```
+
+`x` and `y` are whole percentages of the original width and height measured
+from the top left. `cover` fills the box at 100–250% zoom, keeping that
+point visible. `contain` shows the whole image. Missing settings use centered
+cover at 100%. An edit never changes the file.
+
+In Haskell, use `photoFrame` to validate settings and `withSiteFrames` to
+replace the map. Pass `siteFrames site` to `Site.renderPublicationWithFrames`.
+Use the `SiteSpec` field accessors and record updates for sites with or
+without framing. The original constructor still builds an unframed site.
+`Partials.photoUsage` lists every page that uses a URL, including nested
+blocks. `Content.photoRatios` lists its distinct authored shapes.
 
 ## Publish a page
 

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import type {
   IncludeSection,
   PartialSpec,
+  PhotoFrame,
   ScheduleClassSection,
   SectionSpec,
   SiteSpec,
@@ -38,6 +39,10 @@ const shared: PartialSpec = {
 const workshops = {
   title: "Weekend workshops",
   nav: [{ label: "Redeem", href: "/classes" }],
+  frames: {
+    "/assets/lesson.jpg": { x: 23, y: 85, zoom: 120, fit: "cover" },
+    "/media/loaf.webp": { x: 50, y: 50, zoom: 100, fit: "contain" },
+  },
   partials: [
     { name: "header", sections: [{ section: "compactMasthead", title: "Workshops" }] },
     shared,
@@ -60,6 +65,10 @@ const prefilled: SectionSpec = { section: "stripeCatalog", products: [] };
 const resolved: SectionSpec = { ...calendar, projection: {} };
 // @ts-expect-error Dated checkout offers come from the server.
 const offers: SectionSpec = { section: "upcomingClasses", priceIds: [], offers: [] };
+// @ts-expect-error Stretching is not an available fit.
+const stretched: PhotoFrame = { x: 5, y: 10, zoom: 100, fit: "stretch" };
+// @ts-expect-error Remote images are outside the shared photo library.
+const remote: SiteSpec["frames"] = { "https://example.com/lesson.jpg": workshops.frames["/assets/lesson.jpg"] };
 
 test("the content codec preserves nested includes, class slots and catalogue settings", (t) => {
   const runGhc = process.env.SWW_RUN_GHC;
@@ -78,6 +87,8 @@ test("the content codec preserves nested includes, class slots and catalogue set
   assert.equal(result.status, 0, result.stderr);
   const [legacy, current] = JSON.parse(result.stdout);
   assert.deepEqual(legacy.partials, []);
+  assert.equal(legacy.frames, undefined);
+  assert.deepEqual(current.frames, workshops.frames);
   assert.deepEqual(current.partials, workshops.partials);
   assert.deepEqual(current.pages, [
     workshops.pages[0],

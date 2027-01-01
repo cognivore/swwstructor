@@ -11,7 +11,8 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
 import qualified Data.ByteString.Lazy as BL
 import Data.List (sortOn)
-import Data.Maybe (fromMaybe)
+import qualified Data.Map.Strict as M
+import Data.Maybe (fromMaybe, isJust)
 import Data.Ord (Down (..))
 import Data.Set (Set)
 import Data.Text (Text)
@@ -24,6 +25,7 @@ import StickyWM (JSON (..), encode)
 import Swwstructor.Content
 import Swwstructor.Edit
 import Swwstructor.Html (Html, elAttr, htmlConcat, rawHtml, renderHtml)
+import Swwstructor.Media (contentTypeFor, isSafeMediaName)
 import Swwstructor.Server.Admin
 import Swwstructor.Server.Admin.History
 import Swwstructor.Server.Admin.Input
@@ -31,7 +33,7 @@ import Swwstructor.Server.Drafts
 import Swwstructor.Server.Media (MediaEntry (..))
 import Swwstructor.Server.Revisions
 import Swwstructor.Server.Store
-import Swwstructor.Site (Publication (..), PageMode (Preview), renderPublication)
+import Swwstructor.Site (Publication (..), PageMode (Preview), renderPublicationWithFrames)
 import Swwstructor.Templates
 import Text.Read (readMaybe)
 import Web.Scotty
@@ -75,11 +77,21 @@ editorRoutes publication store occupied resolve gate sameOrigin photos assets = 
           pure (v, either (const Nothing) Just snapshot)
         view (historyPage offset entries (length versions > 20))
   get "/admin/editor/v1/media" $ gate $ do
-    uploaded <- disk photos
-    packaged <- disk assets
-    let images dir xs = [JObj [("name",str (meName e)),("url",str (dir <> component (meName e)))
-                              ,("bytes",JNum (fromIntegral (meBytes e)))] | e <- xs]
-    json (JArr (images "/media/" uploaded <> images "/assets/" packaged))
+    entries <- library
+    site <- current >>= resolve
+    json (JArr (map (mediaJSON site) entries))
+  write "/admin/editor/v1/media/frame" $ do
+    ps <- formParams
+    (url, expected, frame) <- either problem pure (frameFields ps)
+    entries <- library
+    entry <- maybe (problem (InvalidEdit "This photo is no longer in the library.")) pure (lookup url entries)
+    published <- publish $ \live -> pure $ do
+      unless (frameRevision live url == expected) $
+        Left (StaleEdit "Someone changed this photo. Reopen it to check the latest framing before saving.")
+      let updateFrame = if frame == defaultFrame then M.delete url else M.insert url frame
+      pure $ if frame == frameFor live url then live else withSiteFrames (updateFrame (siteFrames live)) live
+    resolved <- resolve published
+    json (mediaJSON resolved (url, entry))
   get "/admin/editor/v1/drafts" $ gate $ do
     entries <- disk (withSite store (\_ -> listDrafts store))
     json $ JArr [JObj [("key",str (keyText (infoKey info))),("title",str (infoTitle info))
@@ -210,10 +222,17 @@ editorRoutes publication store occupied resolve gate sameOrigin photos assets = 
     ps <- formParams
     previous <- checked (readVersion store (field "v" ps))
     update "/admin/history" $ \site -> do
-      guardRevision (siteRevision site) (field "revision" ps)
-      restore (field "scope" ps) (field "path" ps) previous site
+      let scope = field "scope" ps
+          path = field "path" ps
+      guardRevision (if scope == "frame" then frameRevision site path else siteRevision site) (field "revision" ps)
+      restore scope path previous site
   where
     current = liftIO (readSite store)
+    library = do
+      uploaded <- disk photos
+      packaged <- disk assets
+      let images dir xs = [(dir <> meName e, e) | e <- xs, isSafeMediaName (meName e), isJust (contentTypeFor (meName e))]
+      pure (images "/media/" uploaded <> images "/assets/" packaged)
     write route action = post route $ gate $ do
       origin <- sameOrigin
       fetchSite <- header "Sec-Fetch-Site"
@@ -257,12 +276,25 @@ editorRoutes publication store occupied resolve gate sameOrigin photos assets = 
               pg:_ -> resolveWithOrigins site pg
               [] -> []
           title = containerTitle path site
-          out = renderPublication publication {publicationPath = path} Preview (siteTheme site) title
+          out = renderPublicationWithFrames (siteFrames site) publication {publicationPath = path} Preview (siteTheme site) title
                     (siteFooter site) [sec | (_,_,sec) <- items]
           origins = elAttr "nav" [("hidden",""), ("id","studio-origins")] $
             htmlConcat [elAttr "a" [("href",sectionUrl (maybe path partialPath name) i)] mempty | (name,i,_) <- items]
       setHeader "Content-Security-Policy" "frame-ancestors 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
       view (rawHtml (T.replace "</body>" (renderHtml origins <> "</body>") (renderHtml out)))
+
+-- Build the usage index just once per response, independent of library size.
+mediaJSON :: SiteSpec -> (Text, MediaEntry) -> JSON
+mediaJSON site = render
+  where
+    pages = photoUsage site
+    ratios = photoRatios site
+    render (url, e) = JObj
+      [ ("name", str (meName e)), ("url", str url), ("bytes", JNum (fromIntegral (meBytes e)))
+      , ("frame", frameToJSON (frameFor site url)), ("revision", str (frameRevision site url))
+      , ("pages", JArr (map str (M.findWithDefault [] url pages)))
+      , ("ratios", JArr (map JNum (M.findWithDefault [] url ratios)))
+      ]
 
 field :: Text -> [(Text,Text)] -> Text
 field name = fromMaybe "" . lookup name
